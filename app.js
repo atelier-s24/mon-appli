@@ -5,7 +5,7 @@
 // - le texte saisi n'est jamais injecté en HTML (on crée les éléments un par un, jamais innerHTML) ;
 // - tout ce qui est chargé (stockage ou import) est revérifié champ par champ.
 
-const VERSION = "5.1";
+const VERSION = "5.3";
 const KEY = "monAppli.data";
 const MAX_IMPORT_BYTES = 5 * 1024 * 1024;
 const MAX_CENTS = 10000000000; // 100 millions d'euros
@@ -21,6 +21,9 @@ const KINDS = {
 // Taux URSSAF micro-entreprise 2026 (service-public.gouv.fr) : 12,3 % vente de marchandises, 21,2 % prestations BIC.
 // Corbeille : types d'éléments (défini ici car la lecture des données en a besoin dès le démarrage).
 const TRASH_KINDS = { op: "Opération", section: "Activité", goal: "Objectif", recurring: "Récurrent", event: "Rendez-vous", note: "Note", contrib: "Versement" };
+// Dépenses du quotidien : catégories.
+const DAILY_CATS = [["resto", "Resto"], ["courses", "Courses"], ["sortie", "Sorties"], ["transport", "Transport"], ["shopping", "Shopping"], ["sante", "Santé"], ["autre", "Autre"]];
+const DAILY_LABEL = Object.fromEntries(DAILY_CATS);
 const TAX_PRESETS = [["0", "Pas concerné"], ["12.4", "Vente de marchandises (12,4 %)"], ["21.3", "Services, livraison (21,3 %)"], ["custom", "Autre taux"]];
 // Activités principales (protégées) : couleurs premium.
 const PREMIUM = {
@@ -152,7 +155,7 @@ function clean(obj) {
       if (c === null) continue;
       const id = okId(o.id) && !opIds.has(o.id) ? o.id : uid();
       opIds.add(id);
-      d.ops.push({ id, sectionId: o.sectionId, type: o.type, cents: c, date: o.date, label: str(o.label, 80).trim(), pay: payOk(o.pay), rec: okId(o.rec) ? o.rec : "", need: o.need === true && o.type !== "rev" });
+      d.ops.push({ id, sectionId: o.sectionId, type: o.type, cents: c, date: o.date, label: str(o.label, 80).trim(), pay: payOk(o.pay), rec: okId(o.rec) ? o.rec : "", need: o.need === true && o.type !== "rev", cat: o.type === "dep" && DAILY_LABEL[o.cat] ? o.cat : "" });
     }
   }
   if (Array.isArray(obj.goals)) {
@@ -222,7 +225,7 @@ function clean(obj) {
       if (!n || typeof n !== "object" || typeof n.body !== "string" || !n.body.trim()) continue;
       const id = okId(n.id) && !nIds.has(n.id) ? n.id : uid();
       nIds.add(id);
-      d.notesList.push({ id, sectionId: ids.has(n.sectionId) ? n.sectionId : "", body: str(n.body, 20000), created: okTime(n.created) || nowT, updated: okTime(n.updated) || nowT });
+      d.notesList.push({ id, sectionId: ids.has(n.sectionId) ? n.sectionId : "", body: str(n.body, 20000), created: okTime(n.created) || nowT, updated: okTime(n.updated) || nowT, pinned: n.pinned === true });
     }
   }
   // Anciennes notes (une par activité, ou une sauvegarde d'avant) : reprises une seule fois, sans doublon.
@@ -245,6 +248,8 @@ function clean(obj) {
   // Règles de réinvestissement automatiques (ajustées avec le conseiller, pas par l'utilisateur).
   d.settings = { savePct: clampNum(st.savePct, 0, 100, 20, 1), urssafFreq: st.urssafFreq === "quarter" ? "quarter" : "month",
     reinvestRevente: clampNum(st.reinvestRevente, 0, 100, 30, 1), reinvestService: clampNum(st.reinvestService, 0, 100, 10, 1) };
+  const db = okCents(st.dailyBudget); if (db) d.settings.dailyBudget = db;
+  if (isDate(st.lockLater)) d.settings.lockLater = st.lockLater;
   if (Array.isArray(obj.urssafPaid)) {
     for (const u of obj.urssafPaid.slice(0, 500)) {
       if (!u || typeof u !== "object" || typeof u.period !== "string" || !/^\d{4}-(\d{2}|T[1-4])$/.test(u.period) || !isDate(u.date)) continue;
@@ -528,7 +533,7 @@ function compact(c) {
   const txt = e >= 1000 ? (e / 1000).toFixed(1).replace(".0", "").replace(".", ",") + "k" : String(Math.round(e));
   return (c > 0 ? "+" : c < 0 ? "−" : "") + txt;
 }
-function calendarBlock(ops, pend) {
+function calendarBlock(ops, pend, secId) {
   const base = new Date();
   const first = new Date(base.getFullYear(), base.getMonth() + calOffset, 1);
   const Y = first.getFullYear(), M = first.getMonth();
@@ -549,6 +554,8 @@ function calendarBlock(ops, pend) {
     const d = Number(p.expected.slice(8));
     expByDay.set(d, (expByDay.get(d) || []).concat(p));
   }
+  const recByDay = new Map();
+  for (const x of recurringBetween(prefix + "-01", prefix + "-" + pad(days), secId || null)) { const d = Number(x.date.slice(8)); recByDay.set(d, (recByDay.get(d) || []).concat(x.r)); }
   const cap = h("p", { class: "cap", "aria-live": "polite", text: "Touche un jour pour voir le détail." });
   const grid = h("div", { class: "cal-grid" });
   for (const l of ["L", "M", "M", "J", "V", "S", "D"]) grid.append(h("span", { class: "cal-dow", "aria-hidden": "true", text: l }));
@@ -560,25 +567,27 @@ function calendarBlock(ops, pend) {
     const net = x ? x.rev - x.out : 0;
     if (x) { monthNet += net; if (net > 0) pos++; else if (net < 0) neg++; }
     const iso = prefix + "-" + pad(d);
-    const exp = expByDay.get(d) || [];
+    const exp = expByDay.get(d) || [], rec = recByDay.get(d) || [];
     const cls = "cal-day" + (x ? (net > 0 ? " pos" : net < 0 ? " neg" : " flat") : "") + (iso === today ? " today" : "");
-    const cell = h("button", { type: "button", class: cls, "aria-pressed": "false", "aria-label": `${d} ${MONTHS_LONG[M]} : ${x ? signed(net) : "aucune opération"}${exp.length ? ", versement attendu" : ""}` },
+    const cell = h("button", { type: "button", class: cls, "aria-pressed": "false", "aria-label": `${d} ${MONTHS_LONG[M]} : ${x ? signed(net) : "aucune opération"}${exp.length ? ", versement attendu" : ""}${rec.length ? ", opération récurrente prévue" : ""}` },
       h("span", { class: "cal-n", text: String(d) }), x ? h("span", { class: "cal-v num", text: compact(net) }) : null,
-      exp.length ? h("span", { class: "cal-exp", "aria-hidden": "true" }) : null);
+      exp.length ? h("span", { class: "cal-exp", "aria-hidden": "true" }) : null,
+      rec.length ? h("span", { class: "cal-rec", "aria-hidden": "true" }) : null);
     cell.addEventListener("click", () => {
       grid.querySelectorAll('[aria-pressed="true"]').forEach((b) => b.setAttribute("aria-pressed", "false"));
       cell.setAttribute("aria-pressed", "true");
       cap.textContent = (x
         ? `${arrowOf(net)}${d} ${MONTHS_LONG[M]} : ${signed(net)} (entrées ${money(x.rev)}, sorties ${money(x.out)}, ${x.n} opération${x.n > 1 ? "s" : ""})`
         : `${d} ${MONTHS_LONG[M]} : aucune opération.`)
-        + (exp.length ? ` Versement attendu : ${exp.map((p) => money(p.cents) + (p.label ? " (" + p.label + ")" : "")).join(", ")}.` : "");
+        + (exp.length ? ` Versement attendu : ${exp.map((p) => money(p.cents) + (p.label ? " (" + p.label + ")" : "")).join(", ")}.` : "")
+        + (rec.length ? ` Récurrent prévu : ${rec.map((r) => recName(r) + " " + recSigned(r)).join(", ")}.` : "");
       cap.className = "cap " + tone(net);
     });
     grid.append(cell);
   }
   const nav = h("div", { class: "cal-nav" },
     h("button", { type: "button", class: "round", "aria-label": "Mois précédent", text: "‹", onclick: () => { calOffset--; render("right"); } }),
-    h("button", { type: "button", class: "round", "aria-label": "Mois suivant", text: "›", disabled: calOffset >= 0, onclick: () => { calOffset++; render("left"); } }));
+    h("button", { type: "button", class: "round", "aria-label": "Mois suivant", text: "›", disabled: calOffset >= 6, onclick: () => { calOffset++; render("left"); } }));
   return h("section", { class: "card" },
     h("div", { class: "card-head" }, h("h2", { text: capFirst(MONTHS_LONG[M]) + " " + Y }), nav),
     grid,
@@ -606,7 +615,7 @@ function backupBanner() {
 // Adresses : #/ dashboard, #/activites, #/recurrent, #/calendrier, #/objectifs, #/notes, #/analyse,
 // #/sauvegarde, #/a/<id>/<onglet> pour une activité (resume, jours, operations, notes).
 const ACT_TABS = [["resume", "Résumé"], ["jours", "Jour par jour"], ["operations", "Opérations"], ["notes", "Notes"]];
-const PAGES = ["activites", "recurrent", "calendrier", "objectifs", "urssaf", "notes", "analyse", "sauvegarde", "corbeille"];
+const PAGES = ["activites", "recurrent", "depenses", "cagnotte", "calendrier", "objectifs", "urssaf", "notes", "analyse", "conseils", "sauvegarde", "corbeille"];
 function currentRoute() { return routeOf(location.hash); }
 const actHref = (sec, tab) => "#/a/" + encodeURIComponent(sec.id) + (tab && tab !== "resume" ? "/" + tab : "");
 let navDir = "fade";
@@ -677,12 +686,12 @@ const swipePage = () => { const r = currentRoute(); return r.page === "dash" || 
 
 // ---------- Tableau de bord ----------
 function dashView() {
-  const view = [...pageHeader("Dashboard", null, null, "top-dash"), pager(null), pendingChip(null), backupBanner()];
+  const view = [...pageHeader("Dashboard", null, null, "top-dash"), pager(null), lockInvite(), pendingChip(null), backupBanner()];
   if (data.sections.length === 0) { view.push(firstActivityCard(), h("div", { class: "fab-zone" }, h("button", { class: "voice-ball", type: "button", "aria-label": "Parler à l'appli", onclick: voiceSheet }, micIcon(26)))); return view; }
   // Le principal d'abord : le résultat, la courbe, puis le détail par activité et la répartition.
   const [hero, tl] = heroBlock(data.ops);
   view.push(periodControl(), hero, lineChart(data.ops, liveSecs()), tl, activitiesTable(data.ops), repartitionBlock(data.ops));
-  view.push(forecastBlock());
+  view.push(adviceTeaser(), upcomingCard(7), forecastBlock());
   view.push(fab(null));
   return view;
 }
@@ -751,8 +760,8 @@ function opsList(all, presetId, showSection) {
 // ---------- Calendrier ----------
 function calendarView() {
   const view = [...pageHeader("Calendrier"), pendingChip(null),
-    h("p", { class: "lead", text: "Vert : le jour t'a rapporté de l'argent. Rouge : il t'en a coûté. Point bleu : un versement est attendu." }),
-    calendarBlock(data.ops, pendingList(null)), agendaBlock()];
+    h("p", { class: "lead", text: "Vert : le jour t'a rapporté de l'argent. Rouge : il t'en a coûté. Point bleu : un versement est attendu. Trait orange : une opération récurrente est prévue." }),
+    calendarBlock(data.ops, pendingList(null)), agendaBlock(), upcomingCard(30)];
   if (data.sections.length) view.push(fab(null));
   return view;
 }
@@ -896,29 +905,337 @@ function analysisView() {
       h("p", { class: "muted small", text: "Repère courant (règle 50/30/20) appliqué à ton bénéfice moyen, réserve URSSAF déjà retirée. Ce n'est pas un conseil financier personnalisé." }),
       goalsMonthly > 0 ? h("p", { class: goalsMonthly <= base * 0.2 ? "gain" : "loss",
         text: `${goalsMonthly <= base * 0.2 ? "▲" : "▼"} Tes objectifs demandent ${money(goalsMonthly)} par mois : ${goalsMonthly <= base * 0.2 ? "c'est dans ta capacité d'épargne." : "c'est plus que ta capacité d'épargne estimée."}` }) : null));
-    view.push(h("section", { class: "card an" },
-      h("div", { class: "card-head" }, h("h2", { text: "Tes activités sur 3 mois" })),
-      h("div", { class: "group flat" }, liveSecs()
-        .map((sec) => ({ sec, t: totals(opsOf(sec.id).filter((o) => o.date >= last3[2].from && o.date <= last3[0].to)) }))
-        .sort((x, y) => y.t.net - x.t.net)
-        .map(({ sec, t }) => h("div", { class: "row static" }, secDot(sec),
-          h("span", { class: "main" }, h("span", { class: "name", text: sec.name }),
-            h("span", { class: "sub", text: t.rev ? `Marge : ${Math.round((t.net / t.rev) * 100)} % de ce qui entre` : "Pas de revenus sur 3 mois" })),
-          h("span", { class: "amt num " + tone(t.net), text: arrowOf(t.net) + signed(t.net) }))))));
+    view.push(...analysisExtra());
   }
-  const copied = h("p", { class: "saved", "aria-live": "polite" });
-  view.push(h("section", { class: "card an ask" },
-    h("div", { class: "card-head" }, h("h2", { text: "Ton conseiller IA" })),
-    h("p", { text: "Pose tes questions à l'écrit ou à la voix, envoie la photo d'une fiche de paie, demande une analyse complète : ton conseiller répond avec tes vrais chiffres." }),
-    h("p", { class: "muted small", text: "1. Copie tes données. 2. Ouvre le conseiller. 3. Colle-les dans « Mes données ». Tes notes sont incluses, pour qu'il comprenne ton contexte (mois sans travail, difficultés…). À refaire quand tu veux un conseil à jour." }),
-    h("div", { class: "btns" },
-      h("button", { class: "btn primary", type: "button", text: "Copier mes données pour le conseiller", onclick: async () => {
-        try { await navigator.clipboard.writeText(advisorPayload()); copied.textContent = "Données copiées. Ouvre le conseiller et colle-les dans « Mes données »."; }
-        catch (e) { copied.textContent = "La copie a été refusée par le téléphone."; }
-      } }),
-      h("a", { class: "btn", href: CONSEILLER_URL, target: "_blank", rel: "noopener noreferrer", text: "Ouvrir le conseiller" })),
-    copied));
+  view.push(h("a", { class: "btn primary block", href: "#/conseils", text: "Voir mes conseils" }));
   return view;
+}
+
+
+// ---------- Conseiller intégré : l'appli analyse tes chiffres et te conseille, sans IA ni connexion ----------
+// Repères 2026 (sources officielles : service-public, impots.gouv) : plafonds micro-entreprise et franchise de TVA.
+const LIMITS_2026 = { microVente: 20310000, microService: 8360000, tvaVente: 8500000, tvaService: 3750000 };
+const LEVELS = { alerte: { label: "Alerte", rank: 0 }, attention: { label: "À surveiller", rank: 1 }, idee: { label: "Idée", rank: 2 }, bon: { label: "Point fort", rank: 3 } };
+const pctOf = (a, b) => (b ? Math.round((a / b) * 100) : 0);
+// Dépenses obligatoires par mois : la plus haute entre la moyenne constatée et les récurrences obligatoires.
+function needsMonthly() {
+  const last3 = monthsBack(3, true);
+  const seen = last3.reduce((a, m) => a + between(data.ops, m.from, m.to).filter((o) => o.need && o.type !== "rev").reduce((s, o) => s + o.cents, 0), 0) / 3;
+  const rec = data.recurring.filter((r) => !r.paused && r.need && r.type !== "rev").reduce((a, r) => a + monthlyEq(r), 0);
+  return Math.round(Math.max(seen, rec));
+}
+const isSafetyGoal = (g) => /precaution|securite|urgence|coussin|imprevu/.test(norm(g.name));
+function activityStats(sec, months) {
+  const from = months[months.length - 1].from, to = months[0].to;
+  const ops = between(opsOf(sec.id), from, to), t = totals(ops), urs = urssafOf(ops);
+  const days = new Set(ops.filter((o) => o.type === "rev").map((o) => o.date)).size;
+  return { sec, ops, t, urs, net: t.net - urs, days, perDay: days ? Math.round(t.rev / days) : 0, margin: t.rev ? (t.net - urs) / t.rev : 0, roi: t.inv ? (t.rev - t.dep - t.inv - urs) / t.inv : null };
+}
+// Note sur 100 : marge, sécurité, régularité, diversification, charges fixes.
+function healthScore() {
+  const last3 = monthsBack(3, true), a = avgOver(data.ops, last3);
+  const left = a.net - a.urs, keep = a.rev ? left / a.rev : 0;
+  const needs = needsMonthly(), saved = data.goals.reduce((s, g) => s + goalStats(g).saved, 0);
+  const nets = monthsBack(6, true).map((m) => pocketOf(between(data.ops, m.from, m.to)));
+  const mean = nets.reduce((s, v) => s + v, 0) / nets.length;
+  const sd = Math.sqrt(nets.reduce((s, v) => s + (v - mean) ** 2, 0) / nets.length);
+  const cv = mean > 0 ? sd / mean : 1;
+  const earn = liveSecs().filter((x) => x.kind !== "perso").map((x) => totals(between(opsOf(x.id), last3[2].from, last3[0].to)).rev);
+  const totalRev = earn.reduce((s, v) => s + v, 0), maxShare = totalRev ? Math.max(...earn) / totalRev : 1;
+  const fixedOut = data.recurring.filter((r) => !r.paused && r.type !== "rev").reduce((s, r) => s + monthlyEq(r), 0);
+  const fixedRatio = a.rev ? fixedOut / a.rev : fixedOut ? 1 : 0;
+  const clamp = (v) => Math.max(0, Math.min(1, v));
+  const pillars = [
+    ["Marge", 25, a.rev ? clamp(keep / 0.25) : 0, a.rev ? `Il te reste ${pctOf(left, a.rev)} % de ce qui rentre` : "Pas encore de revenus"],
+    ["Sécurité", 25, needs ? clamp(saved / (3 * needs)) : 0.4, needs ? `${(saved / needs).toFixed(1).replace(".", ",")} mois de dépenses obligatoires de côté` : "Indique tes besoins obligatoires"],
+    ["Régularité", 20, clamp(1 - cv), mean > 0 ? (cv < 0.35 ? "Revenus réguliers" : "Revenus qui varient beaucoup") : "Pas assez d'historique"],
+    ["Diversification", 15, earn.length > 1 ? clamp((1 - maxShare) / 0.5) : 0.2, earn.length > 1 ? `Ta plus grosse activité : ${pctOf(maxShare * 100, 100)} % des revenus` : "Une seule source de revenus"],
+    ["Charges fixes", 15, clamp(1 - fixedRatio / 0.6), a.rev ? `${pctOf(fixedOut, a.rev)} % de tes revenus partent en charges fixes` : "—"]];
+  const score = Math.round(pillars.reduce((s, p) => s + p[1] * p[2], 0));
+  const label = score >= 75 ? "Solide" : score >= 55 ? "Correct" : score >= 35 ? "Fragile" : "À risque";
+  return { score, label, pillars };
+}
+function advice() {
+  const out = [];
+  const add = (level, title, text, action) => out.push({ level, title, text, action });
+  const today = todayISO(), now = new Date();
+  const last3 = monthsBack(3, true), a = avgOver(data.ops, last3);
+  const hasHist = last3.some((m) => between(data.ops, m.from, m.to).length);
+  const earnSecs = liveSecs().filter((x) => x.kind !== "perso");
+  if (!data.ops.length) { add("idee", "Commence par tes chiffres", "Ajoute tes revenus et tes dépenses (ou importe ton relevé) : les conseils se calculent tout seuls.", { label: "Ajouter une opération", fn: () => opSheet(null) }); return out; }
+  // Marge : combien il reste vraiment
+  const left = a.net - a.urs;
+  if (hasHist && a.rev) {
+    const keep = left / a.rev;
+    if (left < 0) add("alerte", "Tu perds de l'argent chaque mois", `En moyenne, ${money(-left)} de plus sortent que ce qui rentre (3 derniers mois). Coupe d'abord les dépenses non obligatoires, puis vise un revenu plus régulier.`, { label: "Voir mes dépenses", href: "#/depenses" });
+    else if (keep < 0.1) add("attention", "Il te reste trop peu", `Il te reste ${pctOf(left, a.rev)} % de ce qui rentre. Les experts visent au moins 20 % pour épargner et encaisser les imprévus.`);
+    else if (keep >= 0.2) add("bon", "Bonne marge", `Il te reste ${pctOf(left, a.rev)} % de ce qui rentre, après dépenses et URSSAF : c'est au-dessus des 20 % recommandés.`);
+  }
+  // Coussin de sécurité
+  const needs = needsMonthly(), saved = data.goals.reduce((s, g) => s + goalStats(g).saved, 0);
+  if (needs > 0) {
+    const months = saved / needs;
+    if (!data.goals.some(isSafetyGoal)) add(months < 1 ? "alerte" : "attention", "Crée ton épargne de précaution",
+      `Règle de base en finance : garder 3 à 6 mois de dépenses obligatoires de côté, soit ${money(3 * needs)} à ${money(6 * needs)} pour toi. Avec des revenus qui varient (livraison, revente), vise plutôt 6 mois.`,
+      { label: "Créer l'objectif", fn: () => { const d = new Date(); d.setMonth(d.getMonth() + 12); data.goals.push({ id: uid(), name: "Épargne de précaution", target: 3 * needs, deadline: isoOf(d), created: today, color: GOAL_TONES[4][0], contribs: [] }); save(); go("#/objectifs", "fade"); toast("Objectif créé : 3 mois de dépenses obligatoires"); } });
+    else if (months < 3) add("attention", "Coussin de sécurité trop mince", `Tu as ${months.toFixed(1).replace(".", ",")} mois de dépenses obligatoires de côté. Objectif : 3 mois minimum (${money(3 * needs)}).`);
+    else add("bon", "Coussin de sécurité en place", `${months.toFixed(1).replace(".", ",")} mois de dépenses obligatoires de côté : tu peux encaisser un coup dur.`);
+  } else add("idee", "Indique tes dépenses obligatoires", "Coche « Besoin obligatoire » sur ton loyer, ton carburant, tes assurances : l'appli calculera ton coussin de sécurité.");
+  // Activités : la meilleure, celles qui perdent, la dépendance
+  const stats = earnSecs.map((sec) => activityStats(sec, last3)).filter((s) => s.ops.length);
+  const totalRev = stats.reduce((s, x) => s + x.t.rev, 0);
+  for (const s of stats) if (s.net < 0) add("alerte", `${s.sec.name} te fait perdre de l'argent`, `${money(-s.net)} de perte sur 3 mois (${money(s.t.rev)} encaissés, ${money(s.t.dep + s.t.inv)} sortis). Monte tes prix, réduis les frais ou mets l'activité en pause.`, { label: "Ouvrir l'activité", href: actHref(s.sec) });
+  const best = stats.filter((s) => s.net > 0).sort((x, y) => y.net - x.net)[0];
+  if (best && stats.length > 1) add("bon", `${best.sec.name} est ta meilleure activité`, `${money(best.net)} net sur 3 mois, avec une marge de ${Math.round(best.margin * 100)} %.${best.perDay ? ` Environ ${money(best.perDay)} par jour travaillé.` : ""} C'est là que ton temps rapporte le plus.`);
+  if (totalRev && stats.length) {
+    const top = stats.slice().sort((x, y) => y.t.rev - x.t.rev)[0], share = top.t.rev / totalRev;
+    if (share > 0.75) add("attention", `Tout repose sur ${top.sec.name}`, `${Math.round(share * 100)} % de tes revenus viennent de là. Si la plateforme change ses règles ou si tu t'arrêtes, tout s'arrête : développe une deuxième source.`);
+  }
+  // Comparer les activités de service : € par jour travaillé
+  const svc = stats.filter((s) => s.sec.kind === "service" && s.days >= 3).sort((x, y) => y.perDay - x.perDay);
+  if (svc.length > 1) add("idee", "Où ton temps rapporte le plus", svc.map((s) => `${s.sec.name} : ${money(s.perDay)} par jour travaillé`).join(", ") + ". Donne la priorité à la première quand tu choisis quoi faire.");
+  // Achat-revente : rentabilité de l'argent investi, stock qui dort
+  const six = monthsBack(6, true);
+  for (const sec of earnSecs.filter((x) => x.kind === "revente")) {
+    const s = activityStats(sec, six);
+    if (!s.t.inv) continue;
+    if (s.roi < 0) add("attention", `${sec.name} : stock pas encore rentabilisé`, `Sur 6 mois tu as investi ${money(s.t.inv)} et il manque encore ${money(Math.round(-s.roi * s.t.inv))} de ventes pour rentrer dans tes frais. Repère classique en revente : revendre au moins 2 fois le prix d'achat.`);
+    else if (s.roi >= 0.3) add("bon", `${sec.name} : investissement rentable`, `Chaque euro investi t'a rapporté ${(1 + s.roi).toFixed(2).replace(".", ",")} € sur 6 mois. Tu peux réinvestir une part plus grande des bénéfices.`);
+    const d60 = isoOf(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 60));
+    const r60 = totals(between(opsOf(sec.id), d60, today));
+    if (r60.inv > 0 && r60.rev < r60.inv * 0.6) add("attention", `${sec.name} : ton stock dort`, `Tu as acheté pour ${money(r60.inv)} en 2 mois mais vendu seulement ${money(r60.rev)}. Avant de racheter, écoule ce que tu as (baisse de prix, lots, photos refaites).`);
+  }
+  // Dépenses en hausse ce mois-ci, dépenses du quotidien
+  const mNow = monthRange(0), dNow = now.getDate();
+  const curDep = between(data.ops, mNow.from, today).filter((o) => o.type === "dep").reduce((s, o) => s + o.cents, 0);
+  const prevM = monthRange(-1), prevSame = isoOf(new Date(now.getFullYear(), now.getMonth() - 1, Math.min(dNow, new Date(now.getFullYear(), now.getMonth(), 0).getDate())));
+  const prevDep = between(data.ops, prevM.from, prevSame).filter((o) => o.type === "dep").reduce((s, o) => s + o.cents, 0);
+  if (prevDep > 0 && curDep > prevDep * 1.25 && curDep - prevDep > 3000) add("attention", "Tes dépenses grimpent", `${money(curDep)} dépensés ce mois-ci contre ${money(prevDep)} à la même date le mois dernier (+${pctOf(curDep - prevDep, prevDep)} %).`, { label: "Voir le détail", href: "#/depenses" });
+  const daily = dailyOps(between(data.ops, mNow.from, today)), dailySum = daily.reduce((s, o) => s + o.cents, 0);
+  if (data.settings.dailyBudget && dailySum > data.settings.dailyBudget) add("alerte", "Budget du quotidien dépassé", `${money(dailySum)} dépensés au quotidien ce mois-ci pour un budget de ${money(data.settings.dailyBudget)}.`, { label: "Voir", href: "#/depenses" });
+  else if (daily.length >= 5) {
+    const byCat = {};
+    for (const o of daily) byCat[o.cat || "autre"] = (byCat[o.cat || "autre"] || 0) + o.cents;
+    const [k, v] = Object.entries(byCat).sort((x, y) => y[1] - x[1])[0];
+    add("idee", `${DAILY_LABEL[k]} : ton premier poste du quotidien`, `${money(v)} ce mois-ci, ${pctOf(v, dailySum)} % de tes dépenses du quotidien. ${data.settings.dailyBudget ? "" : "Fixe-toi un budget mensuel pour garder le cap."}`, data.settings.dailyBudget ? null : { label: "Fixer un budget", href: "#/depenses" });
+  }
+  // Charges fixes et abonnements
+  const fixedOut = data.recurring.filter((r) => !r.paused && r.type !== "rev").reduce((s, r) => s + monthlyEq(r), 0);
+  if (a.rev && fixedOut > a.rev * 0.5) add("alerte", "Trop de charges fixes", `${money(fixedOut)} par mois de charges fixes, soit ${pctOf(fixedOut, a.rev)} % de tes revenus moyens. Au-delà de 50 %, le moindre mois creux devient difficile.`, { label: "Voir le récurrent", href: "#/recurrent" });
+  const subs = data.recurring.filter((r) => !r.paused && r.type === "dep" && !r.need);
+  if (subs.length) { const sum = subs.reduce((s, r) => s + monthlyEq(r), 0); if (sum >= 1500) add("idee", "Fais le tri dans tes abonnements", `${subs.length} récurrence${subs.length > 1 ? "s" : ""} non obligatoire${subs.length > 1 ? "s" : ""} : ${money(sum)} par mois, ${money(sum * 12)} par an.`, { label: "Voir le récurrent", href: "#/recurrent" }); }
+  // Seuils légaux 2026 (micro-entreprise et TVA)
+  const y0 = now.getFullYear() + "-01-01";
+  const caOf = (k) => liveSecs().filter((x) => x.kind === k && everTaxed(x)).reduce((s, x) => s + totals(between(opsOf(x.id), y0, today)).rev, 0);
+  const caS = caOf("service"), caV = caOf("revente");
+  if (caS > LIMITS_2026.tvaService * 0.8) add("alerte", "Seuil de TVA des services bientôt atteint", `${money(caS)} encaissés cette année en services. Au-delà de ${money(LIMITS_2026.tvaService)}, tu dois facturer la TVA (plafond micro : ${money(LIMITS_2026.microService)}). Parles-en à un comptable.`);
+  if (caV > LIMITS_2026.tvaVente * 0.8) add("alerte", "Seuil de TVA des ventes bientôt atteint", `${money(caV)} de ventes cette année. Au-delà de ${money(LIMITS_2026.tvaVente)}, la TVA s'applique (plafond micro : ${money(LIMITS_2026.microVente)}).`);
+  // Ventes entre particuliers : déclaration des plateformes
+  for (const sec of earnSecs.filter((x) => x.kind === "revente" && !everTaxed(x))) {
+    const sales = between(opsOf(sec.id), y0, today).filter((o) => o.type === "rev");
+    const n = sales.length, sum = sales.reduce((s, o) => s + o.cents, 0);
+    if (n >= 20 || sum >= 150000) add("attention", `${sec.name} : les plateformes déclarent tes ventes`, `${n} ventes et ${money(sum)} cette année. À partir de 30 ventes ou 2 000 € par an, la plateforme transmet tes ventes aux impôts. Vendre tes propres affaires reste non imposable, mais acheter pour revendre est une activité commerciale à déclarer.`);
+  }
+  // Rythme du mois en cours
+  if (hasHist && dNow >= 10 && a.net) {
+    const dim = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
+    const proj = Math.round((pocketOf(between(data.ops, mNow.from, today)) * dim) / dNow), avgLeft = a.net - a.urs;
+    if (avgLeft > 0 && proj < avgLeft * 0.7) add("attention", "Ce mois-ci, tu es en dessous de ton rythme", `À ce rythme, tu finiras le mois vers ${signed(proj)}, contre ${signed(avgLeft)} en moyenne.`);
+    else if (avgLeft > 0 && proj > avgLeft * 1.2) add("bon", "Mois au-dessus de la moyenne", `À ce rythme, tu finiras le mois vers ${signed(proj)}, contre ${signed(avgLeft)} en moyenne. Profites-en pour épargner plus.`);
+  }
+  // Pas de revenu depuis longtemps
+  const lastRev = data.ops.filter((o) => o.type === "rev" && earnSecs.some((x) => x.id === o.sectionId)).reduce((m, o) => (o.date > m ? o.date : m), "");
+  if (lastRev) { const gap = daysSince(lastRev); if (gap >= 7) add("attention", `Aucun revenu depuis ${gap} jours`, "Si c'est voulu (repos, vacances), note-le dans tes notes : le conseiller IA en tiendra compte."); }
+  // Meilleurs jours de la semaine
+  const top = svc[0] || stats.find((s) => s.sec.kind === "service");
+  if (top) {
+    const revs = between(opsOf(top.sec.id), monthsBack(6, true)[5].from, today).filter((o) => o.type === "rev");
+    if (new Set(revs.map((o) => o.date)).size >= 12) {
+      const sum = Array(7).fill(0), cnt = Array(7).fill(0), seen = new Set();
+      for (const o of revs) { const d = dateOf(o.date).getDay(); sum[d] += o.cents; if (!seen.has(o.date)) { seen.add(o.date); cnt[d]++; } }
+      const avg = sum.map((v, i) => (cnt[i] ? v / cnt[i] : 0));
+      const order = avg.map((v, i) => [v, i]).filter((x) => x[0] > 0).sort((x, y) => y[0] - x[0]);
+      if (order.length >= 3) add("idee", `${top.sec.name} : tes meilleurs jours`, `${order.slice(0, 2).map(([v, i]) => `${DAYS[i]} (${money(Math.round(v))} en moyenne)`).join(" et ")}. Le moins bon : ${DAYS[order[order.length - 1][1]]}. Organise ta semaine autour.`);
+    }
+  }
+  // Argent en attente en retard
+  const late = data.pending.filter((p) => p.expected < today);
+  if (late.length) add("alerte", `${late.length} paiement${late.length > 1 ? "s" : ""} en retard`, `${money(late.reduce((s, p) => s + p.cents, 0))} annoncés mais pas reçus. Relance l'acheteur ou la plateforme, ou ouvre un litige.`, { label: "Voir", fn: () => pendingSheet(null) });
+  // Objectifs
+  const plan = goalPlan();
+  if (!data.goals.length) add("idee", "Donne un but à ton argent", "Un objectif (voiture, mariage, épargne de précaution) avec une date : l'appli calcule ce qu'il faut mettre de côté sur chaque bénéfice.", { label: "Créer un objectif", href: "#/objectifs" });
+  else if (plan && plan.totalShare > 1) add("alerte", "Tes objectifs dépassent tes moyens", `Ils demandent ${Math.round(plan.totalShare * 100)} % de ce qui te reste chaque mois. Repousse une date ou baisse un montant.`, { label: "Voir les objectifs", href: "#/objectifs" });
+  // URSSAF à mettre de côté ce mois-ci
+  const ursMonth = urssafOf(between(data.ops, mNow.from, today));
+  if (ursMonth > 0) add("idee", `Mets ${money(ursMonth)} de côté pour l'URSSAF`, "C'est ce que tu devras déclarer et payer sur tes revenus de ce mois-ci. Garde-le sur un compte à part pour ne pas le dépenser.", { label: "Voir l'URSSAF", href: "#/urssaf" });
+  // Protection et sauvegarde
+  const nb = daysSince(data.lastExport);
+  if (data.ops.length >= 5 && (nb === null || nb >= 7)) add("attention", "Sauvegarde tes données dans iCloud", nb === null ? "Tu n'as encore jamais sauvegardé. Si tu perds ton téléphone, tout est perdu." : `Dernière sauvegarde il y a ${nb} jours.`, { label: "Sauvegarder", fn: exportData });
+  if (!lockCfg()) add("idee", "Protège l'appli avec Face ID", "Un code et Face ID à l'ouverture : personne ne voit tes comptes si on prend ton téléphone.", { label: "Activer", fn: pinSetup });
+  return out.sort((x, y) => LEVELS[x.level].rank - LEVELS[y.level].rank);
+}
+function adviceIcon(level) {
+  const glyph = { alerte: "▼", attention: "!", idee: "✦", bon: "▲" }[level];
+  return h("span", { class: "adv-ic adv-" + level, "aria-hidden": "true", text: glyph });
+}
+function adviceCard(x) {
+  const btn = x.action ? (x.action.href ? h("a", { class: "btn small-btn", href: x.action.href, text: x.action.label })
+    : h("button", { class: "btn small-btn", type: "button", text: x.action.label, onclick: x.action.fn })) : null;
+  return h("article", { class: "adv adv-l-" + x.level },
+    adviceIcon(x.level),
+    h("div", { class: "adv-body" }, h("span", { class: "adv-tag", text: LEVELS[x.level].label }), h("h3", { text: x.title }), h("p", { text: x.text }), btn));
+}
+function scoreRing(score) {
+  const r = 34, c = 2 * Math.PI * r;
+  const ring = s("svg", { viewBox: "0 0 84 84", width: "84", height: "84", "aria-hidden": "true" },
+    s("circle", { cx: 42, cy: 42, r, fill: "none", stroke: "#EEF0F3", "stroke-width": 8 }),
+    s("circle", { class: "ring-val", cx: 42, cy: 42, r, fill: "none", stroke: score >= 75 ? "var(--gain)" : score >= 55 ? "var(--accent)" : score >= 35 ? "var(--invest)" : "var(--loss)",
+      "stroke-width": 8, "stroke-linecap": "round", "stroke-dasharray": `${(c * score) / 100} ${c}`, transform: "rotate(-90 42 42)" }),
+    s("text", { x: 42, y: 47, "text-anchor": "middle", class: "ring-txt" }, String(score)));
+  return ring;
+}
+function healthCard(compact) {
+  const hs = healthScore();
+  const card = h("section", { class: "card health" + (compact ? " compact" : "") },
+    h("div", { class: "health-top" }, scoreRing(hs.score),
+      h("div", null, h("p", { class: "health-lab", text: "Santé financière" }), h("p", { class: "health-val", text: `${hs.label}, ${hs.score} sur 100` }))));
+  if (!compact) card.append(h("div", { class: "pillars" }, hs.pillars.map(([name, max, v, txt]) => {
+    const bar = h("span"); bar.style.width = Math.round(v * 100) + "%";
+    return h("div", { class: "pillar" }, h("div", { class: "pl-head" }, h("strong", { text: name }), h("span", { class: "num", text: `${Math.round(v * max)}/${max}` })),
+      h("div", { class: "pl-track" }, bar), h("span", { class: "pl-txt", text: txt }));
+  })));
+  return card;
+}
+// Page Conseils : d'abord l'appli qui te conseille, ensuite l'IA pour aller plus loin.
+function conseilsView() {
+  const view = [...pageHeader("Conseils", null, null, "top-analyse"), healthCard(false)];
+  const list = advice();
+  const counts = { alerte: 0, attention: 0, idee: 0, bon: 0 };
+  for (const x of list) counts[x.level]++;
+  view.push(h("p", { class: "lead", text: `${list.length} conseil${list.length > 1 ? "s" : ""} calculé${list.length > 1 ? "s" : ""} à partir de tes chiffres : ${counts.alerte} alerte${counts.alerte > 1 ? "s" : ""}, ${counts.attention} à surveiller, ${counts.idee} idée${counts.idee > 1 ? "s" : ""}, ${counts.bon} point${counts.bon > 1 ? "s" : ""} fort${counts.bon > 1 ? "s" : ""}.` }));
+  view.push(h("div", { class: "adv-list" }, list.map(adviceCard)));
+  view.push(aiCard());
+  view.push(tip("info", "D'où viennent ces conseils", "Règles reconnues en gestion et en finance personnelle (épargne de précaution de 3 à 6 mois, au moins 20 % d'épargne, charges fixes sous 50 % des revenus, diversifier ses revenus), seuils officiels 2026 de la micro-entreprise et de la TVA, et tes propres chiffres. Ce n'est pas un conseil financier personnalisé : pour un cas précis, demande à un comptable."));
+  return view;
+}
+function aiCard() {
+  const msg = h("p", { class: "saved", "aria-live": "polite" });
+  return h("section", { class: "card an ask" },
+    h("div", { class: "card-head" }, h("h2", { text: "Aller plus loin avec l'IA" })),
+    h("p", { text: "Ton conseiller Claude répond à tes questions avec tes vrais chiffres, tes notes et ton agenda. Pose-lui une question précise : « Je fais quoi de mes 300 € ce mois-ci ? »" }),
+    h("div", { class: "btns" }, h("button", { class: "btn primary", type: "button", text: "Envoyer mes données à l'IA", onclick: () => {
+      // Copie et ouverture dans le même geste : l'iPhone l'autorise.
+      const p = navigator.clipboard ? navigator.clipboard.writeText(advisorPayload()) : Promise.reject();
+      window.open(CONSEILLER_URL, "_blank", "noopener");
+      p.then(() => { msg.textContent = "Données copiées. Dans le conseiller, ouvre « Mes données » et colle-les."; }, () => { msg.textContent = "La copie a été refusée par le téléphone. Réessaie."; });
+    } })),
+    msg);
+}
+// Résumé sur le dashboard : les deux conseils les plus importants.
+function adviceTeaser() {
+  if (!data.ops.length) return null;
+  const top = advice().filter((x) => x.level !== "bon").slice(0, 2);
+  if (!top.length) return null;
+  return h("section", { class: "card adv-teaser" },
+    h("div", { class: "card-head" }, h("h2", { text: "Conseils" }), h("a", { class: "link small", href: "#/conseils", text: "Tout voir" })),
+    h("div", { class: "adv-list" }, top.map(adviceCard)));
+}
+
+// ---------- Analyse : plus de calculs ----------
+const MONTHS_SHORT_FR = ["janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc."];
+function analysisExtra() {
+  const out = [];
+  const last3 = monthsBack(3, true), six = monthsBack(6, true).reverse();
+  const stats = liveSecs().filter((x) => x.kind !== "perso").map((sec) => activityStats(sec, last3)).filter((s) => s.ops.length);
+  const totalRev = stats.reduce((s, x) => s + x.t.rev, 0);
+  if (stats.length) out.push(h("section", { class: "card an" }, h("div", { class: "card-head" }, h("h2", { text: "Tes activités en détail" })),
+    h("p", { class: "muted small", text: "Sur les 3 derniers mois complets." }),
+    h("div", { class: "act-cmp" }, stats.sort((x, y) => y.net - x.net).map((s) => h("div", { class: "cmp" },
+      h("div", { class: "cmp-head" }, secDot(s.sec), h("strong", { text: s.sec.name }), h("span", { class: "num " + tone(s.net), text: arrowOf(s.net) + signed(s.net) + " net" })),
+      h("div", { class: "cmp-cells num" },
+        h("span", null, h("small", { text: "Encaissé" }), money(s.t.rev)),
+        h("span", null, h("small", { text: "Marge" }), Math.round(s.margin * 100) + " %"),
+        h("span", null, h("small", { text: "Part du total" }), pctOf(s.t.rev, totalRev) + " %"),
+        s.sec.kind === "revente" ? h("span", null, h("small", { text: "Rendement" }), s.roi === null ? "—" : (s.roi >= 0 ? "+" : "") + Math.round(s.roi * 100) + " %")
+          : h("span", null, h("small", { text: "Par jour travaillé" }), s.perDay ? money(s.perDay) : "—")))))));
+  // 6 mois : net en poche
+  const nets = six.map((m) => ({ m, v: pocketOf(between(data.ops, m.from, m.to)) }));
+  const maxAbs = Math.max(1, ...nets.map((x) => Math.abs(x.v)));
+  out.push(h("section", { class: "card an" }, h("div", { class: "card-head" }, h("h2", { text: "Net des 6 derniers mois" })),
+    h("div", { class: "mbars" }, nets.map(({ m, v }) => {
+      const bar = h("span", { class: "mbar-fill " + (v >= 0 ? "pos" : "neg") }); bar.style.height = Math.max(2, Math.round((Math.abs(v) / maxAbs) * 100)) + "%";
+      return h("div", { class: "mbar", title: `${m.name} : ${signed(v)}` }, h("span", { class: "mbar-v num " + tone(v), text: compact(v) }), h("span", { class: "mbar-track" }, bar), h("span", { class: "mbar-m", text: MONTHS_SHORT_FR[Number(m.from.slice(5, 7)) - 1] }));
+    }))));
+  // Où part l'argent (3 mois)
+  const from = last3[2].from, to = last3[0].to, outOps = between(data.ops, from, to).filter((o) => o.type !== "rev");
+  if (outOps.length) {
+    const groups = new Map();
+    for (const o of outOps) {
+      const sec = sectionById(o.sectionId);
+      const key = o.cat ? "Quotidien : " + DAILY_LABEL[o.cat] : o.type === "inv" ? `Investi (${sec ? sec.name : "?"})` : o.need ? "Besoins obligatoires" : `Dépenses ${sec ? sec.name : ""}`;
+      groups.set(key, (groups.get(key) || 0) + o.cents);
+    }
+    const list = [...groups.entries()].sort((x, y) => y[1] - x[1]).slice(0, 8), tot = outOps.reduce((s, o) => s + o.cents, 0);
+    out.push(h("section", { class: "card an" }, h("div", { class: "card-head" }, h("h2", { text: "Où part ton argent" })),
+      h("p", { class: "muted small", text: `${money(tot)} sortis en 3 mois, soit ${money(Math.round(tot / 3))} par mois.` }),
+      h("div", { class: "dbars" }, list.map(([k, v]) => {
+        const bar = h("span", { class: "dbar-fill" }); bar.style.width = Math.max(3, pctOf(v, list[0][1])) + "%";
+        return h("div", { class: "dbar wide" }, h("span", { class: "dbar-lab", text: k }), h("span", { class: "dbar-track" }, bar), h("strong", { class: "num", text: money(v) }));
+      }))));
+  }
+  // Seuils officiels 2026
+  const y0 = new Date().getFullYear() + "-01-01", today = todayISO();
+  const caOf = (k) => liveSecs().filter((x) => x.kind === k && everTaxed(x)).reduce((s, x) => s + totals(between(opsOf(x.id), y0, today)).rev, 0);
+  const caS = caOf("service"), caV = caOf("revente");
+  if (caS || caV) {
+    const gauge = (label, v, lim) => { const bar = h("span"); bar.style.width = Math.min(100, pctOf(v, lim)) + "%"; if (v > lim * 0.8) bar.className = "hot";
+      return h("div", { class: "pillar" }, h("div", { class: "pl-head" }, h("strong", { text: label }), h("span", { class: "num", text: `${money(v)} / ${money(lim)}` })), h("div", { class: "pl-track" }, bar)); };
+    out.push(h("section", { class: "card an" }, h("div", { class: "card-head" }, h("h2", { text: "Seuils 2026 de ta micro-entreprise" })),
+      h("div", { class: "pillars" },
+        caS ? gauge("Services : franchise de TVA", caS, LIMITS_2026.tvaService) : null,
+        caS ? gauge("Services : plafond micro", caS, LIMITS_2026.microService) : null,
+        caV ? gauge("Ventes : franchise de TVA", caV, LIMITS_2026.tvaVente) : null,
+        caV ? gauge("Ventes : plafond micro", caV, LIMITS_2026.microVente) : null),
+      tip("info", "C'est quoi ?", "Chiffre d'affaires encaissé depuis le 1er janvier par tes activités soumises à l'URSSAF. Sous la franchise, tu ne factures pas de TVA ; au-dessus du plafond micro, tu changes de régime. Seuils officiels 2026.")));
+  }
+  return out;
+}
+
+// ---------- Récurrent dans le calendrier ----------
+// Les échéances à venir apparaissent dans le calendrier et l'agenda.
+function recurringBetween(from, to, secId) {
+  const out = [];
+  for (const r of data.recurring) {
+    if (r.paused || (secId && r.sectionId !== secId)) continue;
+    let d = r.next, guard = 0;
+    while (d <= to && guard++ < 400) { if (d >= from) out.push({ r, date: d }); d = addPeriod(d, r.freq, r.day); }
+  }
+  return out.sort((a, b) => (a.date < b.date ? -1 : 1));
+}
+const recSigned = (r) => (r.type === "rev" ? "+" : "−") + money(r.cents);
+function upcomingCard(days) {
+  const today = todayISO(), end = isoOf(new Date(Date.now() + days * 86400000));
+  const list = recurringBetween(today, end);
+  if (!list.length) return null;
+  const outSum = list.filter((x) => x.r.type !== "rev").reduce((s, x) => s + x.r.cents, 0);
+  return h("section", { class: "card" }, h("div", { class: "card-head" }, h("h2", { text: `À venir sur ${days} jours` }), outSum ? h("span", { class: "num loss small", text: "−" + money(outSum) }) : null),
+    h("div", { class: "group flat" }, list.slice(0, 8).map(({ r, date }) => {
+      const sec = sectionById(r.sectionId);
+      return h("button", { type: "button", class: "row", onclick: () => recurringSheet(r) }, sec ? secDot(sec) : null,
+        h("span", { class: "main" }, h("span", { class: "name", text: recName(r) }), h("span", { class: "sub", text: capFirst(longDay(date)) })),
+        h("span", { class: "amt num " + (r.type === "rev" ? "gain" : "loss"), text: recSigned(r) }));
+    })));
+}
+
+// ---------- Face ID proposé dès le dashboard ----------
+function lockInvite() {
+  if (lockCfg() || !data.ops.length) return null;
+  const later = data.settings.lockLater;
+  if (later && daysSince(later) !== null && daysSince(later) < 7) return null;
+  return h("div", { class: "banner lock-invite", role: "status" },
+    h("span", { text: "Protège tes comptes : Face ID à chaque ouverture." }),
+    h("button", { class: "link", type: "button", text: "Activer", onclick: pinSetup }),
+    h("button", { class: "link muted", type: "button", text: "Plus tard", onclick: () => { data.settings.lockLater = todayISO(); save(); render(null); } }));
 }
 
 // ---------- Sauvegarde ----------
@@ -962,7 +1279,7 @@ function activityView(sec, tab) {
     const [hero, tl] = heroBlock(all);
     view.push(periodControl(), hero, lineChart(all, null), tl);
     if (sec.kind !== "perso") view.push(repartitionBlock(all), verdictBlock(all));
-  } else if (tab === "jours") view.push(calendarBlock(all, pendingList(sec.id)));
+  } else if (tab === "jours") view.push(calendarBlock(all, pendingList(sec.id), sec.id));
   else if (tab === "operations") view.push(periodControl(), ...opsList(all, sec.id, false));
   else view.push(...activityNotes(sec));
   view.push(fab(sec.id));
@@ -1062,25 +1379,7 @@ function repartitionBlock(scopeOps) {
   const ops = scopeOps.filter(inPeriod);
   const t = totals(ops);
   if (!t.rev && !t.dep && !t.inv) return null;
-  const urs = urssafOf(ops);
-  const needs = ops.filter((o) => o.need && o.type !== "rev").reduce((a, o) => a + o.cents, 0);
-  const left = t.net - urs;
-  let reinv = 0;
-  const reNames = [], ursNames = [];
-  for (const sec of data.sections) {
-    const so = ops.filter((o) => o.sectionId === sec.id), su = urssafOf(so);
-    if (su > 0) ursNames.push(sec.name);
-    const pct = reinvestPct(sec);
-    if (!pct) continue;
-    const after = totals(so).net - su;
-    if (after > 0) { reinv += Math.round((after * pct) / 100); reNames.push(`${sec.name} ${pct} %`); }
-  }
-  reinv = Math.min(reinv, Math.max(0, left));
-  const base = Math.max(0, left - reinv);
-  const minSave = Math.round((base * data.settings.savePct) / 100);
-  const split = goalSplit(base), goalSum = split.reduce((a, x) => a + x.cents, 0);
-  const saveAmt = Math.min(base, Math.max(minSave, goalSum));
-  const spend = base - saveAmt;
+  const { urs, needs, left, reinv, reNames, ursNames, base, minSave, split, goalSum, saveAmt, spend } = gestionOf(ops);
   const line = (label, value, cls) => h("div", { class: cls || "" }, h("span", { text: label }), h("strong", { class: "num", text: value }));
   const rows = h("div", { class: "an-rows num" },
     line("Encaissé", money(t.rev)),
@@ -1825,7 +2124,7 @@ function chartBuckets() {
 }
 // scopeOps : opérations concernées. parts : activités à dessiner chacune dans sa couleur (dashboard).
 // Sans parts (page d'une activité) : barres de ce qui entre (revenus) et de ce qui sort (dépenses, investi).
-function lineChart(scopeOps, parts, enter) {
+function lineChart(scopeOps, parts, enter, big) {
   const bk = chartBuckets();
   const sums = bk.map((b) => totals(between(scopeOps, b.from, b.to)));
   const total = bk.map((b) => pocketOf(between(scopeOps, b.from, b.to)));
@@ -1836,7 +2135,9 @@ function lineChart(scopeOps, parts, enter) {
   if (flows) sums.forEach((t) => all.push(t.rev, -(t.dep + t.inv)));
   let max = Math.max(0, ...all), min = Math.min(0, ...all);
   if (max === min) max = min + 100;
-  const W = 340, top = 12, base = 132, H = 158, L = 8, R = 8;
+  // En grand : plus haut en portrait, plus large en paysage.
+  const wide = big && innerWidth > innerHeight;
+  const W = wide ? 640 : 340, top = 12, base = big ? (wide ? 262 : 286) : 132, H = base + 26, L = 8, R = 8;
   const x = (i) => (bk.length === 1 ? W / 2 : L + (i * (W - L - R)) / (bk.length - 1));
   const y = (v) => top + ((max - v) / (max - min)) * (base - top);
   const zeroY = y(0), band = (W - L - R) / Math.max(1, bk.length - 1);
@@ -1926,7 +2227,7 @@ function lineChart(scopeOps, parts, enter) {
     if (k === chartMode) return;
     const dir = k === "month" ? "left" : "right";
     chartMode = k;
-    const next = lineChart(scopeOps, parts, dir);
+    const next = lineChart(scopeOps, parts, dir, big);
     card.replaceWith(next);
   };
   const sw = h("div", { class: "ch-switch", role: "group", "aria-label": "Échelle du graphique" },
@@ -1940,8 +2241,11 @@ function lineChart(scopeOps, parts, enter) {
     sx = null;
     if (Math.abs(dx) > 40 && Math.abs(dx) > Math.abs(dy) * 1.3) setMode(dx < 0 ? "month" : "day");
   }, { passive: true });
-  card = h("section", { class: "card chart" + (enter ? " ch-in-" + enter : "") },
-    h("div", { class: "card-head" }, h("h2", { text: CHART_NAMES[chartMode] }), sw), svg, dashes, legend, cap);
+  const title = h("h2", { text: CHART_NAMES[chartMode] });
+  const tools = h("div", { class: "ch-tools" }, sw, big ? null : h("button", { type: "button", class: "round ch-expand", "aria-label": "Afficher le graphique en grand", onclick: () => chartFull(scopeOps, parts) }, expandIcon()));
+  if (!big) { title.classList.add("ch-title"); title.addEventListener("click", () => chartFull(scopeOps, parts)); }
+  card = h("section", { class: "card chart" + (big ? " chart-big" : "") + (enter ? " ch-in-" + enter : "") },
+    h("div", { class: "card-head" }, title, tools), svg, dashes, legend, cap);
   return card;
 }
 
@@ -2079,21 +2383,23 @@ function openMenu() {
       h("div", { class: "m-row" }, actLink, chev),
       subs,
       link("#/recurrent", "Récurrent", r.page === "recurrent"),
-      taxed ? link("#/urssaf", "URSSAF", r.page === "urssaf") : null),
+      link("#/depenses", "Dépenses du quotidien", r.page === "depenses"),
+      link("#/cagnotte", "Cagnotte", r.page === "cagnotte")),
     h("div", { class: "m-group", role: "group", "aria-label": "Organisation" },
       link("#/calendrier", "Calendrier et agenda", r.page === "calendrier"),
-      link("#/objectifs", "Objectifs", r.page === "objectifs"),
-      link("#/notes", "Notes", r.page === "notes")),
+      link("#/notes", "Notes", r.page === "notes"),
+      link("#/objectifs", "Objectifs", r.page === "objectifs")),
     h("div", { class: "m-group m-duo", role: "group", "aria-label": "Analyse et conseil" },
       link("#/analyse", "Analyse", r.page === "analyse", h("span", { class: "m-ico", "aria-hidden": "true", text: "✦" }), "m-analyse"),
-      h("a", { class: "m-item m-advisor", href: CONSEILLER_URL, target: "_blank", rel: "noopener noreferrer" }, chatIcon(), h("span", { text: "Conseiller" }))),
+      link("#/conseils", "Conseils", r.page === "conseils", chatIcon(), "m-advisor")),
+    taxed ? h("div", { class: "m-group", role: "group", "aria-label": "Cotisations" }, link("#/urssaf", "URSSAF", r.page === "urssaf")) : null,
     h("div", { class: "drawer-foot" },
       h("div", { class: "m-foot-row" },
-        link("#/sauvegarde", "Réglages et sauvegarde", r.page === "sauvegarde", null, "m-small"),
+        link("#/sauvegarde", "Réglages", r.page === "sauvegarde", null, "m-small"),
+        trashButton(),
         h("button", { type: "button", class: "btn primary m-new", text: "+ Opération",
           onclick: () => { menu.close(); opSheet(null, r.page === "act" ? r.sec.id : null); } })),
-      h("p", { class: "m-version" }, "Version " + VERSION + (pend ? `, ${pend} opération${pend > 1 ? "s" : ""} à clarifier` : ""),
-        data.trash.length ? h("a", { href: "#/corbeille", class: "m-trash", onclick: () => { navDir = "fade"; menu.close(); } }, `Corbeille (${data.trash.length})`) : null))));
+      h("p", { class: "m-version", text: "Version " + VERSION + (pend ? `, ${pend} opération${pend > 1 ? "s" : ""} à clarifier` : "") }))));
   if (!menu.open) menu.showModal();
 }
 menu.addEventListener("close", () => { menu.classList.remove("drag"); menu.style.transform = ""; menu.style.transition = ""; });
@@ -2118,7 +2424,7 @@ function routeOf(hash) {
 const isFloat = (el) => el && el.classList && el.classList.contains("fab-zone");
 function buildView(r) {
   const views = { dash: dashView, activites: activitiesView, recurrent: recurringView, calendrier: calendarView,
-    objectifs: goalsView, urssaf: urssafView, notes: notesView, analyse: analysisView, sauvegarde: backupView, corbeille: trashView };
+    objectifs: goalsView, urssaf: urssafView, notes: notesView, analyse: analysisView, sauvegarde: backupView, corbeille: trashView, depenses: dailyView, cagnotte: cagnotteView, conseils: conseilsView };
   return (r.page === "act" ? activityView(r.sec, r.tab) : views[r.page]()).filter(Boolean);
 }
 function floatBox() {
@@ -2196,7 +2502,8 @@ document.addEventListener("touchstart", (e) => {
   const t = e.touches[0], base = { x: t.clientX, y: t.clientY, lx: t.clientX, lt: performance.now(), v: 0, axis: null, raf: 0, dx: 0 };
   if (e.target.closest && e.target.closest(".reo-handle, input, textarea, select")) return;
   if (menu.open) { if (e.target.closest && e.target.closest("#menu") && !e.target.closest(".m-ctx")) gst = { ...base, kind: "menu" }; return; }
-  if (t.clientX <= EDGE) { gst = { ...base, kind: "edge" }; return; }
+  const onAct = currentRoute().page === "act";
+  if (t.clientX <= EDGE && !onAct) { gst = { ...base, kind: "edge" }; return; }
   if (!swipePage() || e.target.closest(".tabs, .chips, .chart svg, .ch-switch, .ag-week")) return;
   gst = { ...base, kind: "page" };
 }, { passive: true });
@@ -2208,6 +2515,8 @@ document.addEventListener("touchmove", (e) => {
     if (Math.abs(dx) < 6 && Math.abs(dy) < 6) return;
     g.axis = Math.abs(dx) > Math.abs(dy) ? "x" : "y";
     if (g.axis === "y" || (g.kind === "edge" && dx < 0) || (g.kind === "menu" && dx > 0)) { gst = null; return; }
+    // Sur le dashboard il n'y a rien à gauche : glisser vers la droite ouvre le menu.
+    if (g.kind === "page" && dx > 0 && currentRoute().page === "dash") g.kind = "edge";
     startDrag(g);
   }
   if (e.cancelable) e.preventDefault();
@@ -2400,7 +2709,8 @@ function showLock(auto) {
   }
   const forgot = h("button", { type: "button", class: "link lock-forgot", text: "Code oublié ?", onclick: forgotPin });
   box = h("div", { id: "lock", class: "lockscreen", role: "dialog", "aria-modal": "true", "aria-label": "Appli verrouillée" },
-    h("img", { class: "lock-logo", src: "logo-192.png", alt: "" }), pad.el, forgot);
+    h("img", { class: "lock-logo", src: "logo-192.png", alt: "" }), pad.el,
+    cfg.cred ? h("button", { type: "button", class: "btn primary lock-fid", onclick: () => tryFace(false) }, faceIcon(), h("span", { text: "Utiliser Face ID" })) : null, forgot);
   document.body.append(box);
   if (cfg.cred && auto) setTimeout(() => tryFace(true), 350);
   return true;
@@ -2723,16 +3033,19 @@ function agendaBlock() {
   const today = todayISO(), sel = agendaDay || today;
   const d0 = dateOf(sel), monday = new Date(d0.getFullYear(), d0.getMonth(), d0.getDate() - ((d0.getDay() + 6) % 7));
   const evOn = (iso) => data.events.filter((e) => e.date === iso).sort(evSort);
+  const sun = new Date(monday.getFullYear(), monday.getMonth(), monday.getDate() + 6);
+  const recWeek = recurringBetween(isoOf(monday), isoOf(sun));
+  const recOn = (iso) => recWeek.filter((x) => x.date === iso).map((x) => x.r);
   let card = null;
   const refresh = () => { const n = agendaBlock(); card.replaceWith(n); };
   const strip = h("div", { class: "ag-week", role: "group", "aria-label": "Jours de la semaine" }, [0, 1, 2, 3, 4, 5, 6].map((i) => {
-    const d = new Date(monday.getFullYear(), monday.getMonth(), monday.getDate() + i), iso = isoOf(d), n = evOn(iso).length;
+    const d = new Date(monday.getFullYear(), monday.getMonth(), monday.getDate() + i), iso = isoOf(d), n = evOn(iso).length + recOn(iso).length;
     return h("button", { type: "button", class: "ag-day" + (iso === sel ? " on" : "") + (iso === today ? " today" : ""), "aria-pressed": String(iso === sel),
-      "aria-label": longDay(iso) + (n ? `, ${n} rendez-vous` : ""), onclick: () => { agendaDay = iso; refresh(); } },
+      "aria-label": longDay(iso) + (n ? `, ${n} élément${n > 1 ? "s" : ""} prévu${n > 1 ? "s" : ""}` : ""), onclick: () => { agendaDay = iso; refresh(); } },
       h("span", { class: "ag-dow", text: DAYS[d.getDay()].slice(0, 3) }), h("span", { class: "ag-n", text: String(d.getDate()) }), h("span", { class: "ag-dot" + (n ? " has" : "") }));
   }));
   const shift = (k) => { const d = dateOf(sel); d.setDate(d.getDate() + 7 * k); agendaDay = isoOf(d); refresh(); };
-  const list = evOn(sel);
+  const list = evOn(sel), recs = recOn(sel);
   const evRow = (e, withDate) => h("div", { class: "ag-evw" },
     h("button", { type: "button", class: "ag-ev", onclick: () => eventSheet(e) },
       h("span", { class: "ag-time num" }, h("strong", { text: withDate ? niceDate(e.date) : e.start || "Journée" }), h("span", { text: withDate ? e.start || "" : e.end ? "→ " + e.end : "" })),
@@ -2747,7 +3060,10 @@ function agendaBlock() {
         h("button", { type: "button", class: "round", "aria-label": "Semaine suivante", text: "›", onclick: () => shift(1) }))),
     strip,
     h("p", { class: "ag-date", text: capFirst(longDay(sel)) }),
-    h("div", { class: "ag-list" }, list.length ? list.map((e) => evRow(e, false)) : [h("p", { class: "ag-empty", text: "Rien de prévu ce jour-là." })]),
+    h("div", { class: "ag-list" }, list.length || recs.length ? [...list.map((e) => evRow(e, false)), ...recs.map((r) => h("button", { type: "button", class: "ag-ev ag-rec", onclick: () => recurringSheet(r) },
+      h("span", { class: "ag-time num" }, h("strong", { text: "Récurrent" }), h("span", { text: FREQS[r.freq].replace("Chaque ", "") })),
+      h("span", { class: "ag-body" }, h("span", { class: "ag-title", text: recName(r) }), h("span", { class: "ag-place num " + (r.type === "rev" ? "gain" : "loss"), text: recSigned(r) }))))]
+      : [h("p", { class: "ag-empty", text: "Rien de prévu ce jour-là." })]),
     h("button", { type: "button", class: "btn primary ag-add", text: "+ Rendez-vous", onclick: () => eventSheet(null, sel) }),
     next.length ? h("h3", { class: "ag-sub", text: "Ensuite" }) : null,
     next.length ? h("div", { class: "ag-list" }, next.map((e) => evRow(e, true))) : null);
@@ -2929,7 +3245,8 @@ function trashed(entry, msg) {
   toast(msg + ". Dans la corbeille 30 jours.", true, { label: "Annuler", fn: () => { if (trashRestore(entry)) { render("fade"); toast("Restauré"); } } });
 }
 function trashView() {
-  const view = [...pageHeader("Corbeille"), h("p", { class: "lead", text: `Ce que tu supprimes reste ici ${TRASH_DAYS} jours. Tu peux le remettre en place, ou le supprimer pour de bon.` })];
+  const view = [...pageHeader("Corbeille et archives"), h("p", { class: "lead", text: `Ce que tu supprimes reste ici ${TRASH_DAYS} jours. Tu peux le remettre en place, ou le supprimer pour de bon.` })];
+  if (archivedSecs().length) view.push(h("button", { type: "button", class: "arch-btn", onclick: archivedSheet }, h("span", { text: "Activités archivées" }), h("span", { class: "arch-count", text: String(archivedSecs().length) })));
   if (!data.trash.length) { view.push(h("div", { class: "empty" }, h("p", { text: "La corbeille est vide." }))); return view; }
   view.push(h("div", { class: "group" }, data.trash.map((t) => {
     const days = Math.max(0, TRASH_DAYS - Math.floor((Date.now() - Date.parse(t.at)) / 86400000));
@@ -2961,15 +3278,17 @@ function noteWhen(isoTime) {
 }
 function noteRow(n, showSec) {
   const sec = n.sectionId ? sectionById(n.sectionId) : null;
-  return h("button", { type: "button", class: "note-row", onclick: () => noteSheet(n) },
-    h("span", { class: "note-t", text: noteTitle(n) }),
+  const b = h("button", { type: "button", class: "note-row", onclick: () => noteSheet(n) },
+    h("span", { class: "note-t" }, n.pinned ? pinIcon() : null, noteTitle(n)),
     h("span", { class: "note-s" }, h("span", { class: "note-d num", text: noteWhen(n.updated) }), h("span", { text: notePreview(n) || "Pas de texte en plus" })),
     showSec && sec ? h("span", { class: "note-sec" }, secDot(sec, "sw"), sec.name) : null);
+  longPress(b, () => noteActions(n));
+  return b;
 }
 function notesGroups(list, showSec) {
   const sorted = [...list].sort((a, b) => (a.updated < b.updated ? 1 : -1));
   const today = todayISO(), week = isoOf(new Date(Date.now() - 7 * 86400000));
-  const groups = [["Aujourd'hui", (n) => n.updated.slice(0, 10) === today], ["7 derniers jours", (n) => n.updated.slice(0, 10) >= week], ["Plus tôt", () => true]];
+  const groups = [["Épinglées", (n) => n.pinned], ["Aujourd'hui", (n) => n.updated.slice(0, 10) === today], ["7 derniers jours", (n) => n.updated.slice(0, 10) >= week], ["Plus tôt", () => true]];
   const out = [], used = new Set();
   for (const [title, test] of groups) {
     const g = sorted.filter((n) => !used.has(n) && test(n));
@@ -2989,7 +3308,8 @@ function notesView() {
     const q = norm(notesQuery.trim());
     const list = data.notesList.filter((n) => (notesFilter === "all" || (notesFilter === "gen" ? !n.sectionId : n.sectionId === notesFilter)) && (!q || norm(n.body).includes(q)));
     listBox.replaceChildren(...(list.length ? notesGroups(list, notesFilter === "all") : [h("div", { class: "empty" },
-      h("p", { text: q ? "Aucune note ne contient ce mot." : "Aucune note ici. Touche le crayon pour en écrire une." }))]));
+      h("p", { text: q ? "Aucune note ne contient ce mot." : "Aucune note ici. Touche le crayon pour en écrire une." }))]),
+      list.length ? h("p", { class: "foot", text: "Appui long sur une note : renommer, épingler, déplacer, dupliquer, partager, supprimer." }) : null);
   };
   search.addEventListener("input", () => { notesQuery = search.value; paint(); });
   const chip = (k, label, dot) => h("button", { type: "button", class: "chip", "aria-pressed": String(notesFilter === k), onclick: () => { notesFilter = k; render("fade"); } }, dot || null, label);
@@ -3190,6 +3510,220 @@ function advisorPayload() {
   return JSON.stringify({ app: "monAppli", version: VERSION, exporteLe: new Date().toISOString(), resume: summaryText().replace(/\nMa question : $/, ""), data: d });
 }
 
+// ---------- Graphique en grand ----------
+function expandIcon() {
+  return s("svg", { viewBox: "0 0 20 20", width: "18", height: "18", "aria-hidden": "true" },
+    s("path", { d: "M12 3h5v5M8 17H3v-5M17 3l-6 6M3 17l6-6", fill: "none", stroke: "currentColor", "stroke-width": "1.8", "stroke-linecap": "round", "stroke-linejoin": "round" }));
+}
+function chartFull(scopeOps, parts) {
+  openSheet(h("div", { class: "chart-full" }, lineChart(scopeOps, parts, null, true)), "full-sheet");
+}
+
+// ---------- Gestion : un seul calcul, utilisé par le dashboard et la cagnotte ----------
+function gestionOf(ops) {
+  const t = totals(ops), urs = urssafOf(ops);
+  const needs = ops.filter((o) => o.need && o.type !== "rev").reduce((a, o) => a + o.cents, 0);
+  const left = t.net - urs;
+  let reinv = 0;
+  const reNames = [], ursNames = [];
+  for (const sec of data.sections) {
+    const so = ops.filter((o) => o.sectionId === sec.id), su = urssafOf(so);
+    if (su > 0) ursNames.push(sec.name);
+    const pct = reinvestPct(sec);
+    if (!pct) continue;
+    const after = totals(so).net - su;
+    if (after > 0) { reinv += Math.round((after * pct) / 100); reNames.push(`${sec.name} ${pct} %`); }
+  }
+  reinv = Math.min(reinv, Math.max(0, left));
+  const base = Math.max(0, left - reinv);
+  const minSave = Math.round((base * data.settings.savePct) / 100);
+  const split = goalSplit(base), goalSum = split.reduce((a, x) => a + x.cents, 0);
+  const saveAmt = Math.min(base, Math.max(minSave, goalSum));
+  return { t, urs, needs, left, reinv, reNames, ursNames, base, minSave, split, goalSum, saveAmt, free: Math.max(0, saveAmt - goalSum), spend: base - saveAmt };
+}
+
+// ---------- Cagnotte ----------
+// L'essentiel en quatre cases : ce que tu dois épargner, réinvestir, ce que tu as gagné, ce que tu as perdu.
+function cagnotteView() {
+  const view = [...pageHeader("Cagnotte"), h("p", { class: "lead", text: "Ce que tu dois mettre de côté et réinvestir, ce que tu as gagné et perdu." })];
+  if (!data.sections.length) { view.push(firstActivityCard()); return view; }
+  view.push(periodControl());
+  const ops = data.ops.filter(inPeriod), G = gestionOf(ops), daily = dailyOps(ops).reduce((a, o) => a + o.cents, 0);
+  const box = (cls, label, cents, sub, sign) => h("div", { class: "cg-box " + cls },
+    h("span", { class: "cg-lab", text: label }),
+    h("strong", { class: "cg-val num", text: (sign || "") + money(cents) }),
+    sub ? h("span", { class: "cg-sub", text: sub }) : null);
+  view.push(h("div", { class: "cg-grid" },
+    box("cg-save", "À épargner", G.saveAmt, G.split.length ? G.split.map((x) => `${x.g.name} ${money(x.cents)}`).join(", ") : `${data.settings.savePct} % de ce qui reste`),
+    box("cg-reinv", "À réinvestir", G.reinv, G.reNames.join(", ") || "Rien ce coup-ci"),
+    box("cg-gain", "Gagné", G.t.rev, "Encaissé", "+"),
+    box("cg-loss", "Perdu", G.t.dep, daily ? `dont ${money(daily)} au quotidien` : "Dépenses", G.t.dep ? "−" : "")));
+  const line = (label, value, cls) => h("div", { class: cls || "" }, h("span", { text: label }), h("strong", { class: "num", text: value }));
+  view.push(h("section", { class: "card" }, h("div", { class: "an-rows num" },
+    line("Tu peux dépenser", money(G.spend), "cg-spend"),
+    G.t.inv ? line("Investi (stock, matériel)", "−" + money(G.t.inv)) : null,
+    G.urs ? line("Réserve URSSAF", "−" + money(G.urs)) : null,
+    h("div", { class: "an-total" }, h("span", { text: "Net en poche" }), h("strong", { class: "num " + tone(G.left), text: arrowOf(G.left) + signed(G.left) })))));
+  if (data.goals.length) {
+    view.push(h("h2", { class: "sec", text: "Déjà mis de côté" }));
+    view.push(h("div", { class: "group" }, data.goals.map((g) => {
+      const st = goalStats(g);
+      return h("a", { class: "row", href: "#/objectifs" }, goalDot(g),
+        h("span", { class: "main" }, h("span", { class: "name", text: g.name }), goalProgress(g, st.pct, st.left === 0)),
+        h("span", { class: "amt num", text: money(st.saved) }));
+    })));
+  }
+  view.push(tip("info", "Comment c'est calculé", `Sur ce qui te reste après dépenses et URSSAF : ${data.settings.reinvestRevente} % du bénéfice d'achat-revente et ${data.settings.reinvestService} % de celui des services sont à réinvestir, puis l'épargne suit tes objectifs (au moins ${data.settings.savePct} %). Le reste, tu peux le dépenser. Même calcul que « Gestion » sur le dashboard.`));
+  return view;
+}
+
+// ---------- Dépenses du quotidien ----------
+const dailySec = () => liveSecs().find((x) => x.kind === "perso") || null;
+const dailyOps = (ops) => { const sec = dailySec(); return sec ? ops.filter((o) => o.sectionId === sec.id && o.type === "dep") : []; };
+let dailyCat = "resto";
+function dailyView() {
+  const view = [...pageHeader("Dépenses du quotidien")];
+  // Saisie rapide : un montant, une catégorie, c'est enregistré.
+  const err = h("p", { class: "err", role: "alert" });
+  const amount = h("input", { class: "amount num", inputmode: "decimal", autocomplete: "off", placeholder: "0,00 €", "aria-label": "Montant de la dépense" });
+  const label = h("input", { maxlength: "80", autocomplete: "off", placeholder: "Description (facultatif)", "aria-label": "Description" });
+  const date = h("input", { type: "date", value: todayISO(), min: "2000-01-01", max: "2100-12-31", "aria-label": "Date" });
+  const catName = "dc-" + uid();
+  const cats = h("div", { class: "dcats", role: "radiogroup", "aria-label": "Catégorie" }, DAILY_CATS.map(([k, l]) =>
+    h("label", null, h("input", { type: "radio", name: catName, value: k, checked: k === dailyCat }), h("span", { text: l }))));
+  const form = formWith(err, h("div", { class: "daily-add" }, amount, cats, h("div", { class: "daily-line" }, label, date), err,
+    h("button", { class: "btn primary", type: "submit", text: "Ajouter la dépense" })));
+  form.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const cents = parseAmount(amount.value);
+    if (cents === null) { err.textContent = "Indique un montant, par exemple 12,50."; amount.focus(); return; }
+    if (!isDate(date.value)) { err.textContent = "Choisis une date."; return; }
+    let sec = dailySec();
+    if (!sec) { sec = { id: uid(), name: "Dépenses du quotidien", color: COLORS[3], notes: "", pinned: false, kind: "perso", rate: 0, rates: [{ from: "2000-01-01", rate: 0 }], reinvest: 0, premium: "", vl: 0 }; data.sections.push(sec); }
+    const c = (form.querySelector(`input[name="${catName}"]:checked`) || {}).value;
+    dailyCat = DAILY_LABEL[c] ? c : "autre";
+    const op = { id: uid(), sectionId: sec.id, type: "dep", cents, date: date.value, label: label.value.trim().slice(0, 80) || DAILY_LABEL[dailyCat], pay: "carte", rec: "", need: false, cat: dailyCat };
+    data.ops.push(op);
+    if (!save()) { err.textContent = "Impossible d'enregistrer : stockage plein ou bloqué."; return; }
+    render(null);
+    toast(`${DAILY_LABEL[dailyCat]} : −${money(cents)}`, false, { label: "Annuler", fn: () => { data.ops = data.ops.filter((x) => x !== op); save(); render(null); } });
+  });
+  view.push(h("section", { class: "card" }, form));
+  view.push(dailyBudgetCard());
+  view.push(periodControl());
+  const ops = dailyOps(data.ops.filter(inPeriod));
+  const total = ops.reduce((a, o) => a + o.cents, 0);
+  if (!ops.length) { view.push(h("div", { class: "empty" }, h("p", { text: "Aucune dépense sur cette période." }))); return view; }
+  const r = range();
+  const days = r ? Math.max(1, Math.round((Math.min(dateOf(r.to), dateOf(todayISO())) - dateOf(r.from)) / 86400000) + 1) : 1;
+  view.push(h("div", { class: "hero" }, h("p", { class: "what", text: "Dépensé " + periodText() }),
+    h("p", { class: "big num loss", text: "−" + money(total) }),
+    days > 1 ? h("div", { class: "hero-sub" }, h("span", { class: "prev num", text: `Environ ${money(Math.round(total / days))} par jour` })) : null));
+  // Par catégorie : de la plus grosse à la plus petite.
+  const byCat = DAILY_CATS.map(([k, l]) => ({ k, l, c: ops.filter((o) => (o.cat || "autre") === k).reduce((a, o) => a + o.cents, 0) })).filter((x) => x.c).sort((a, b) => b.c - a.c);
+  view.push(h("section", { class: "card" }, h("div", { class: "card-head" }, h("h2", { text: "Par catégorie" })),
+    h("div", { class: "dbars" }, byCat.map((x) => {
+      const bar = h("span", { class: "dbar-fill" }); bar.style.width = Math.max(3, Math.round((x.c / byCat[0].c) * 100)) + "%";
+      return h("div", { class: "dbar" }, h("span", { class: "dbar-lab", text: x.l }), h("span", { class: "dbar-track" }, bar), h("strong", { class: "num", text: money(x.c) }));
+    }))));
+  view.push(h("h2", { class: "sec", text: "Le détail" }));
+  view.push(h("div", { class: "group" }, [...ops].sort((a, b) => (a.date < b.date ? 1 : -1)).slice(0, 200).map((o) =>
+    h("button", { type: "button", class: "row", onclick: () => opSheet(o) },
+      h("span", { class: "main" }, h("span", { class: "name", text: o.label || DAILY_LABEL[o.cat || "autre"] }),
+        h("span", { class: "sub", text: `${DAILY_LABEL[o.cat || "autre"]}, ${niceDate(o.date)}` })),
+      h("span", { class: "amt num loss", text: "−" + money(o.cents) })))));
+  return view;
+}
+
+// Budget mensuel du quotidien : une jauge simple, et un rythme conseillé par jour.
+function dailyBudgetCard() {
+  const b = data.settings.dailyBudget, now = new Date(), m = monthRange(0);
+  const spent = dailyOps(between(data.ops, m.from, todayISO())).reduce((s, o) => s + o.cents, 0);
+  const setB = async () => {
+    const v = await askText({ title: "Budget du quotidien par mois", value: b ? String(b / 100).replace(".", ",") : "", placeholder: "Par exemple 250", ok: "Enregistrer" });
+    if (v === null) return;
+    if (v === "") { delete data.settings.dailyBudget; save(); render(null); return; }
+    const c = parseAmount(v);
+    if (c === null) { toast("Montant non reconnu"); return; }
+    data.settings.dailyBudget = c; save(); render(null); toast("Budget enregistré : " + money(c) + " par mois");
+  };
+  if (!b) return h("button", { type: "button", class: "add-act", text: "Fixer un budget mensuel pour le quotidien", onclick: setB });
+  const dim = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate(), leftDays = dim - now.getDate() + 1;
+  const left = b - spent, over = left < 0;
+  const bar = h("span", { class: over ? "hot" : "" }); bar.style.width = Math.min(100, pctOf(spent, b)) + "%";
+  return h("section", { class: "card budget" },
+    h("div", { class: "card-head" }, h("h2", { text: "Budget de " + MONTHS_LONG[now.getMonth()] }), h("button", { class: "link small", type: "button", text: "Modifier", onclick: setB })),
+    h("div", { class: "pl-track big" }, bar),
+    h("p", { class: "num " + (over ? "loss" : ""), text: over ? `▼ Dépassé de ${money(-left)} (${money(spent)} sur ${money(b)})` : `${money(spent)} sur ${money(b)} : il te reste ${money(left)}, soit ${money(Math.floor(left / leftDays))} par jour jusqu'à la fin du mois.` }));
+}
+
+// ---------- Notes : appui long, toutes les options ----------
+function askText({ title, value = "", ok = "Enregistrer", placeholder = "" }) {
+  return new Promise((resolve) => {
+    const dlg = h("dialog", { class: "ask", "aria-labelledby": "askt-title" });
+    let done = false;
+    const input = h("input", { class: "ask-input free", maxlength: "80", autocomplete: "off", value, placeholder, "aria-label": title });
+    const finish = (v) => { if (done) return; done = true; dlg.classList.add("out"); setTimeout(() => { try { dlg.close(); } catch (e) {} dlg.remove(); }, REDUCED ? 0 : 160); resolve(v); };
+    const form = h("form", { class: "ask-in" }, h("h2", { id: "askt-title", text: title }), input,
+      h("div", { class: "ask-btns" }, h("button", { class: "btn", type: "button", text: "Annuler", onclick: () => finish(null) }), h("button", { class: "btn primary", type: "submit", text: ok })));
+    form.addEventListener("submit", (e) => { e.preventDefault(); finish(input.value.trim()); });
+    dlg.append(form);
+    dlg.addEventListener("cancel", (e) => { e.preventDefault(); finish(null); });
+    dlg.addEventListener("click", (e) => { if (e.target === dlg) finish(null); });
+    document.body.append(dlg); dlg.showModal();
+    input.focus(); input.select();
+  });
+}
+function noteActions(n) {
+  if (menu.open) menu.close();
+  const act = (label, fn, cls) => h("button", { type: "button", class: "act-item" + (cls ? " " + cls : ""), text: label, onclick: () => { closeSheet(); fn(); } });
+  const sec = n.sectionId ? sectionById(n.sectionId) : null;
+  const done = (msg) => { n.updated = new Date().toISOString(); save(); render(null); toast(msg); };
+  openSheet(h("div", { class: "actions" },
+    h("div", { class: "act-head" }, h("strong", { text: noteTitle(n) }), h("span", { class: "muted small", text: sec ? sec.name : "Note générale" })),
+    act("Ouvrir et modifier", () => noteSheet(n)),
+    act("Renommer", async () => {
+      const v = await askText({ title: "Renommer la note", value: noteTitle(n) === "Nouvelle note" ? "" : noteTitle(n), placeholder: "Titre" });
+      if (!v) return;
+      const lines = n.body.split("\n"), i = lines.findIndex((l) => l.trim());
+      if (i < 0) n.body = v;
+      else { lines[i] = v; n.body = lines.join("\n"); }
+      done("Note renommée");
+    }),
+    act(n.pinned ? "Désépingler" : "Épingler en haut", () => { n.pinned = !n.pinned; done(n.pinned ? "Note épinglée" : "Note désépinglée"); }),
+    act("Déplacer vers une activité", () => noteMoveSheet(n)),
+    act("Dupliquer", () => {
+      const now = new Date().toISOString(), lines = n.body.split("\n"), i = lines.findIndex((l) => l.trim());
+      if (i >= 0) lines[i] = (lines[i] + " (copie)").slice(0, 200);
+      data.notesList.push({ id: uid(), sectionId: n.sectionId, body: lines.join("\n"), created: now, updated: now, pinned: false });
+      save(); render(null); toast("Note dupliquée");
+    }),
+    act("Partager ou copier", async () => {
+      try { if (navigator.share) { await navigator.share({ text: n.body }); return; } } catch (e) { if (e && e.name === "AbortError") return; }
+      try { await navigator.clipboard.writeText(n.body); toast("Note copiée"); } catch (e) { toast("Copie impossible sur cet appareil"); }
+    }),
+    act("Supprimer", async () => {
+      if (!(await ask({ title: "Supprimer cette note ?", text: `« ${noteTitle(n)} » reste 30 jours dans la corbeille.` }))) return;
+      const entry = trashPut("note", n, noteTitle(n));
+      data.notesList = data.notesList.filter((x) => x !== n);
+      trashed(entry, "Note supprimée");
+    }, "danger"),
+    act("Annuler", () => {}, "cancel")));
+}
+function noteMoveSheet(n) {
+  const opt = (sid, label, dot) => h("button", { type: "button", class: "act-item" + (n.sectionId === sid ? " current" : ""), "aria-current": n.sectionId === sid ? "true" : null,
+    onclick: () => { n.sectionId = sid; n.updated = new Date().toISOString(); save(); closeSheet(); render(null); toast("Note déplacée"); } }, dot || null, label);
+  openSheet(h("div", { class: "actions" }, h("h2", { id: "sheet-title", text: "Déplacer la note" }),
+    opt("", "Note générale"), liveSecs().map((x) => opt(x.id, x.name, secDot(x, "sw")))));
+}
+
+// ---------- Corbeille et archives, toujours à portée ----------
+function trashButton() {
+  const n = data.trash.length;
+  return h("a", { href: "#/corbeille", class: "round m-trashbtn", "aria-label": `Corbeille et archives${n ? ", " + n + " élément" + (n > 1 ? "s" : "") : ""}`,
+    onclick: () => { navDir = "fade"; menu.close(); } }, trashIcon(20), n ? h("span", { class: "m-badge", text: String(n) }) : null);
+}
+
 // ---------- Feuilles d'ajout et de modification ----------
 const sheet = document.getElementById("sheet");
 function openSheet(content, cls) {
@@ -3296,7 +3830,7 @@ function opSheet(op, presetSection) {
     if (pendingBox.checked && !isDate(expected.value)) { err.textContent = "Indique quand tu dois recevoir l'argent."; return; }
     const checked = form.querySelector("input[type=radio]:checked");
     const type = checked && TYPE_KEYS.includes(checked.value) ? checked.value : "rev";
-    const fields = { sectionId: select.value, type, cents, date: date.value, label: label.value.trim().slice(0, 80), pay: payOk(pay.value), need: type !== "rev" && needBox.checked };
+    const fields = { sectionId: select.value, type, cents, date: date.value, label: label.value.trim().slice(0, 80), pay: payOk(pay.value), need: type !== "rev" && needBox.checked, cat: op && op.cat && type === "dep" ? op.cat : "" };
     if (!sectionById(fields.sectionId)) return;
     data.ops = data.ops.filter((x) => x !== op);
     data.pending = data.pending.filter((x) => x !== op);
