@@ -5,7 +5,7 @@
 // - le texte saisi n'est jamais injecté en HTML (on crée les éléments un par un, jamais innerHTML) ;
 // - tout ce qui est chargé (stockage ou import) est revérifié champ par champ.
 
-const VERSION = "3.1";
+const VERSION = "3.2";
 const KEY = "monAppli.data";
 const MAX_IMPORT_BYTES = 5 * 1024 * 1024;
 const MAX_CENTS = 10000000000; // 100 millions d'euros
@@ -24,6 +24,9 @@ const TAX_PRESETS = [["0", "Pas concerné"], ["12.3", "Vente de marchandises (12
 const PREMIUM = {
   gold: { label: "Or", hex: "#B8901F", grad: "linear-gradient(135deg, #F7E7A1 0%, #D4AF37 45%, #9C7A1C 100%)" },
   silver: { label: "Argent", hex: "#8E9399", grad: "linear-gradient(135deg, #FAFBFC 0%, #C0C4C9 45%, #7D8288 100%)" },
+  rose: { label: "Or rose", hex: "#B76E79", grad: "linear-gradient(135deg, #FBE3DC 0%, #E0A99E 45%, #A9636D 100%)" },
+  ecaille: { label: "Écaille", hex: "#8A4F1D", grad: "radial-gradient(circle at 28% 30%, #F0B54E 0 16%, transparent 17%), radial-gradient(circle at 68% 62%, #2E170A 0 20%, transparent 21%), radial-gradient(circle at 38% 78%, #C9822F 0 13%, transparent 14%), radial-gradient(circle at 78% 22%, #3E2210 0 12%, transparent 13%), linear-gradient(135deg, #A9652A, #5A3214)" },
+  saphir: { label: "Saphir", hex: "#1C4FD8", grad: "linear-gradient(135deg, #9CC2FF 0%, #2B63F0 45%, #0B2A80 100%)" },
 };
 const CONSEILLER_URL = "https://claude.ai/artifact/1kMWzyiGnuXj4VQra35V3a";
 const PAYS = { "": "Non précisé", virement: "Virement", plateforme: "Versement de la plateforme", carte: "Carte", especes: "Espèces" };
@@ -88,6 +91,14 @@ function secDot(sec, cls) {
   if (sec.premium && PREMIUM[sec.premium]) { d.style.background = PREMIUM[sec.premium].grad; d.classList.add("prem-dot"); }
   return d;
 }
+function pinIcon() {
+  return s("svg", { class: "pin-ic", viewBox: "0 0 16 16", width: "14", height: "14", role: "img", "aria-label": "épinglée" },
+    s("path", { d: "M6.6 9.4l2.8-2.8M7.2 4.6l1.1-1.1a2.6 2.6 0 013.7 3.7l-1.1 1.1M8.8 11.4l-1.1 1.1a2.6 2.6 0 01-3.7-3.7l1.1-1.1", fill: "none", stroke: "currentColor", "stroke-width": "1.7", "stroke-linecap": "round" }));
+}
+function chatIcon() {
+  return s("svg", { class: "m-svg", viewBox: "0 0 20 20", width: "18", height: "18", "aria-hidden": "true" },
+    s("path", { d: "M4 4h12a1.5 1.5 0 011.5 1.5v7A1.5 1.5 0 0116 14H9l-4 3v-3H4a1.5 1.5 0 01-1.5-1.5v-7A1.5 1.5 0 014 4z", fill: "none", stroke: "currentColor", "stroke-width": "1.6", "stroke-linejoin": "round" }));
+}
 function colorDot(color, cls) {
   const d = h("span", { class: cls || "dot", "aria-hidden": "true" });
   d.style.background = color;
@@ -134,7 +145,7 @@ function clean(obj) {
       if (c === null) continue;
       const id = okId(o.id) && !opIds.has(o.id) ? o.id : uid();
       opIds.add(id);
-      d.ops.push({ id, sectionId: o.sectionId, type: o.type, cents: c, date: o.date, label: str(o.label, 80).trim(), pay: payOk(o.pay), rec: okId(o.rec) ? o.rec : "" });
+      d.ops.push({ id, sectionId: o.sectionId, type: o.type, cents: c, date: o.date, label: str(o.label, 80).trim(), pay: payOk(o.pay), rec: okId(o.rec) ? o.rec : "", need: o.need === true && o.type !== "rev" });
     }
   }
   if (Array.isArray(obj.goals)) {
@@ -163,7 +174,7 @@ function clean(obj) {
       const c = okCents(o.cents);
       if (c === null) continue;
       d.pending.push({ id: okId(o.id) ? o.id : uid(), sectionId: o.sectionId, type: o.type, cents: c, date: o.date,
-        expected: isDate(o.expected) ? o.expected : o.date, label: str(o.label, 80).trim(), pay: payOk(o.pay) });
+        expected: isDate(o.expected) ? o.expected : o.date, label: str(o.label, 80).trim(), pay: payOk(o.pay), need: o.need === true && o.type !== "rev" });
     }
   }
   if (Array.isArray(obj.recurring)) {
@@ -172,7 +183,7 @@ function clean(obj) {
       const c = okCents(r.cents);
       if (c === null) continue;
       d.recurring.push({ id: r.id, sectionId: r.sectionId, type: r.type, cents: c, freq: r.freq, next: r.next,
-        day: clampNum(r.day, 1, 31, Number(r.next.slice(8)), 1), label: str(r.label, 80).trim(), paused: r.paused === true });
+        day: clampNum(r.day, 1, 31, Number(r.next.slice(8)), 1), label: str(r.label, 80).trim(), paused: r.paused === true, need: r.need === true && r.type !== "rev" });
     }
   }
   const st = obj.settings && typeof obj.settings === "object" ? obj.settings : {};
@@ -218,7 +229,7 @@ function applyRecurring() {
     if (r.paused || !data.sections.some((x) => x.id === r.sectionId)) continue;
     let guard = 0;
     while (r.next <= today && guard++ < 400) {
-      data.ops.push({ id: uid(), sectionId: r.sectionId, type: r.type, cents: r.cents, date: r.next, label: r.label, pay: "", rec: r.id });
+      data.ops.push({ id: uid(), sectionId: r.sectionId, type: r.type, cents: r.cents, date: r.next, label: r.label, pay: "", rec: r.id, need: !!r.need });
       r.next = addPeriod(r.next, r.freq, r.day);
       added++;
     }
@@ -335,7 +346,7 @@ function countUp(el, target) {
   const from = lastHero;
   lastHero = target;
   if (REDUCED || from === target) { el.textContent = signed(target); return; }
-  const t0 = performance.now(), dur = 550;
+  const t0 = performance.now(), dur = 900;
   const step = (t) => {
     const k = Math.min(1, (t - t0) / dur), e = 1 - Math.pow(1 - k, 3);
     el.textContent = signed(Math.round(from + (target - from) * e));
@@ -627,7 +638,7 @@ function openMenu() {
   const link = (href, label, current, extra, cls) => h("a", { href, class: "m-item" + (cls ? " " + cls : ""),
     "aria-current": current ? "page" : null, onclick: () => { navDir = "fade"; menu.close(); } }, extra || null, h("span", { text: label }));
   const acts = data.sections.map((sec) => {
-    const b = activityButton(sec, "m-item m-sub", [secDot(sec), h("span", { text: sec.name + (sec.pinned ? " 📌" : "") })], "fade");
+    const b = activityButton(sec, "m-item m-sub", [secDot(sec), h("span", { text: sec.name }), sec.pinned ? pinIcon() : null], "fade");
     if (r.page === "act" && r.sec.id === sec.id) b.setAttribute("aria-current", "page");
     return b;
   });
@@ -638,11 +649,11 @@ function openMenu() {
     h("div", { class: "drawer-head" },
       h("span", { class: "drawer-title", text: "Mes comptes" }),
       h("button", { type: "button", class: "round", "aria-label": "Fermer le menu", text: "✕", onclick: () => menu.close() })),
+    h("p", { class: "m-tip", text: "Appui long sur une activité pour ses options." }),
     h("div", { class: "m-group", role: "group", "aria-label": "Mes chiffres" },
       link("#/", "Tableau de bord", r.page === "dash"),
       link("#/activites", "Activités", r.page === "activites"),
       acts,
-      link("#/operations", "Opérations" + (pend ? ` (${pend} à clarifier)` : ""), r.page === "operations"),
       link("#/recurrent", "Récurrent", r.page === "recurrent")),
     h("div", { class: "m-group", role: "group", "aria-label": "Organisation" },
       link("#/calendrier", "Calendrier", r.page === "calendrier"),
@@ -651,15 +662,15 @@ function openMenu() {
     h("div", { class: "m-group m-apart", role: "group", "aria-label": "Analyse et conseil" },
       link("#/analyse", "Analyse", r.page === "analyse", h("span", { class: "m-ico", "aria-hidden": "true", text: "✦" }), "m-analyse"),
       h("a", { class: "m-item m-advisor", href: CONSEILLER_URL, target: "_blank", rel: "noopener noreferrer" },
-        h("span", { class: "m-ico", "aria-hidden": "true", text: "💬" }), h("span", { text: "Conseiller IA" }))),
+        chatIcon(), h("span", { text: "Conseiller IA" }))),
     taxed ? h("div", { class: "m-group", role: "group", "aria-label": "Obligations" }, link("#/urssaf", "URSSAF", r.page === "urssaf", null, "m-small")) : null,
     h("div", { class: "drawer-foot" },
       h("div", { class: "m-foot-row" },
         link("#/sauvegarde", "Sauvegarde et export", r.page === "sauvegarde", null, "m-small"),
         h("button", { type: "button", class: "btn primary m-new", text: "+ Opération",
           onclick: () => { menu.close(); opSheet(null, r.page === "act" ? r.sec.id : null); } })),
-      h("p", { class: "m-version", text: "Version " + VERSION }))));
-  menu.showModal();
+      h("p", { class: "m-version", text: "Version " + VERSION + (pend ? `, ${pend} opération${pend > 1 ? "s" : ""} à clarifier` : "") }))));
+  if (!menu.open) menu.showModal();
 }
 menu.addEventListener("click", (e) => { if (e.target === menu) menu.close(); });
 
@@ -696,31 +707,64 @@ function pager(currentId) {
   }
   return h("div", { class: "pager", "aria-hidden": "true" }, dots, h("span", { class: "pg-hint", text: currentId === null ? "Glisse vers la gauche pour tes activités" : "" }));
 }
-function swipe(dir) {
+function swipeTarget(dir) {
   const r = currentRoute(), order = swipeOrder();
-  if (!order.length) return;
-  if (r.page === "dash") { if (dir === 1) go(actHref(order[0]), "left"); return; }
-  if (r.page !== "act" || r.tab !== "resume") return;
+  if (!order.length) return null;
+  if (r.page === "dash") return dir === 1 ? actHref(order[0]) : null;
+  if (r.page !== "act" || r.tab !== "resume") return null;
   const i = order.findIndex((x) => x.id === r.sec.id);
-  if (i === -1) return;
+  if (i === -1) return null;
   const j = i + dir;
-  if (j < 0) go("#/", "right");
-  else if (j < order.length) go(actHref(order[j]), dir === 1 ? "left" : "right");
+  return j < 0 ? "#/" : j < order.length ? actHref(order[j]) : null;
 }
-let tx = null, ty = 0, tt = 0;
+function swipe(dir) { const target = swipeTarget(dir); if (target) go(target, dir === 1 ? "from-right" : "from-left"); }
+// Glisser : la page suit le doigt, puis part doucement vers l'activité suivante (ou revient en place).
+let tx = null, ty = 0, dragging = false, lastDx = 0;
+const swipePage = () => { const r = currentRoute(); return r.page === "dash" || (r.page === "act" && r.tab === "resume"); };
 document.addEventListener("touchstart", (e) => {
-  tx = null;
-  if (sheet.open || menu.open || e.touches.length !== 1) return;
-  if (e.target.closest("input, textarea, select, .pins, .tabs, .chips")) return;
-  tx = e.touches[0].clientX; ty = e.touches[0].clientY; tt = Date.now();
+  tx = null; dragging = false; lastDx = 0;
+  if (sheet.open || menu.open || e.touches.length !== 1 || !swipePage()) return;
+  if (e.target.closest("input, textarea, select, .pins, .tabs, .chips, .chart svg")) return;
+  tx = e.touches[0].clientX; ty = e.touches[0].clientY;
 }, { passive: true });
-document.addEventListener("touchend", (e) => {
+document.addEventListener("touchmove", (e) => {
   if (tx === null) return;
-  const t = e.changedTouches[0], dx = t.clientX - tx, dy = t.clientY - ty;
-  tx = null;
-  if (Math.abs(dx) < 70 || Math.abs(dy) > Math.abs(dx) * 0.6 || Date.now() - tt > 800) return;
-  swipe(dx < 0 ? 1 : -1);
+  const dx = e.touches[0].clientX - tx, dy = e.touches[0].clientY - ty;
+  if (!dragging) {
+    if (Math.abs(dx) < 12 && Math.abs(dy) < 12) return;
+    if (Math.abs(dy) > Math.abs(dx) * 0.8) { tx = null; return; }
+    dragging = true;
+    app.classList.remove("in-left", "in-right", "in-fade", "in-from-left", "in-from-right");
+    app.style.transition = "none";
+  }
+  const has = !!swipeTarget(dx < 0 ? 1 : -1);
+  lastDx = has ? dx : dx * 0.22; // résistance quand il n'y a rien de ce côté
+  app.style.transform = `translate3d(${lastDx}px,0,0)`;
+  app.style.opacity = String(1 - Math.min(0.4, Math.abs(lastDx) / 800));
 }, { passive: true });
+function endSwipe() {
+  if (tx === null) return;
+  tx = null;
+  if (!dragging) return;
+  dragging = false;
+  const dir = lastDx < 0 ? 1 : -1, target = swipeTarget(dir), W = window.innerWidth;
+  if (REDUCED) { app.style.transform = ""; app.style.opacity = ""; if (target && Math.abs(lastDx) > W * 0.25) swipe(dir); return; }
+  if (target && Math.abs(lastDx) > Math.min(110, W * 0.28)) {
+    app.style.transition = "transform .32s cubic-bezier(.4,0,.2,1), opacity .32s ease";
+    app.style.transform = `translate3d(${dir === 1 ? -W : W}px,0,0)`;
+    app.style.opacity = "0";
+    setTimeout(() => {
+      app.style.transition = "none"; app.style.transform = ""; app.style.opacity = "";
+      go(target, dir === 1 ? "from-right" : "from-left");
+    }, 320);
+  } else {
+    app.style.transition = "transform .45s cubic-bezier(.2,.9,.25,1), opacity .45s ease";
+    app.style.transform = ""; app.style.opacity = "";
+    setTimeout(() => { app.style.transition = ""; }, 460);
+  }
+}
+document.addEventListener("touchend", endSwipe, { passive: true });
+document.addEventListener("touchcancel", endSwipe, { passive: true });
 
 // ---------- Tableau de bord ----------
 function dashView() {
@@ -755,12 +799,13 @@ function activitiesView() {
     const t = totals(opsOf(sec.id).filter(inPeriod));
     return activityButton(sec, "row", [
       secDot(sec),
-      h("span", { class: "main" }, h("span", { class: "name", text: sec.name + (sec.pinned ? " 📌" : "") }),
+      h("span", { class: "main" }, h("span", { class: "name" }, sec.name, sec.pinned ? pinIcon() : null),
         h("span", { class: "sub num", text: KINDS[sec.kind].label + (sec.rate ? `, URSSAF ${pctText(sec.rate)}` : "") })),
       h("span", { class: "amt num " + tone(t.net), text: arrowOf(t.net) + signed(t.net) }),
       h("span", { class: "chev", "aria-hidden": "true", text: "›" })]);
   })));
-  view.push(h("p", { class: "foot", text: "Appui long sur une activité : épingler, ajouter une opération, modifier, supprimer." }));
+  view.push(h("p", { class: "foot", text: "Appui long sur une activité, puis relâche : épingler, ajouter une opération, modifier, supprimer." }));
+  view.push(h("a", { class: "all-ops", href: "#/operations", text: "Voir toutes les opérations ›" }));
   view.push(h("button", { class: "add-act", type: "button", text: "Ajouter une activité", onclick: () => sectionSheet() }));
   view.push(fab(null));
   return view;
@@ -809,7 +854,7 @@ function opsList(all, presetId, showSection) {
     group.append(h("button", { class: "row", type: "button", onclick: () => opSheet(o) },
       showSection && sec ? secDot(sec) : null,
       h("span", { class: "main" },
-        h("span", { class: "name" }, h("span", { class: "tag tag-" + o.type, text: TYPE_LABEL[o.type] }), o.label || ""),
+        h("span", { class: "name" }, h("span", { class: "tag tag-" + o.type, text: TYPE_LABEL[o.type] }), o.need ? h("span", { class: "tag tag-need", text: "Obligatoire" }) : null, o.label || ""),
         h("span", { class: "sub", text: [niceDate(o.date), showSection && sec ? sec.name : "", payLabel(o.pay), o.rec ? "récurrent" : ""].filter(Boolean).join(", ") })),
       h("span", { class: "amt num " + cls, text: signed(sign) })));
   }
@@ -1037,25 +1082,50 @@ function activityView(sec, tab) {
 
 // ---------- Appui long (comme sur les applis de l'iPhone) ----------
 function longPress(el, fn) {
-  let timer = null, fired = false, sx = 0, sy = 0;
+  // Appui long : l'élément se marque pendant l'appui, et les options s'ouvrent quand on relâche (jamais avant).
+  let timer = null, armed = false, touching = false, sx = 0, sy = 0, block = 0;
+  const reset = () => { if (timer) clearTimeout(timer); timer = null; el.classList.remove("pressing"); };
   el.addEventListener("touchstart", (e) => {
-    fired = false;
+    touching = true; armed = false;
     sx = e.touches[0].clientX; sy = e.touches[0].clientY;
-    timer = setTimeout(() => { fired = true; timer = null; fn(); }, 480);
+    timer = setTimeout(() => { timer = null; armed = true; el.classList.add("pressing"); }, 450);
   }, { passive: true });
   el.addEventListener("touchmove", (e) => {
     const t = e.touches[0];
-    if (timer && (Math.abs(t.clientX - sx) > 10 || Math.abs(t.clientY - sy) > 10)) { clearTimeout(timer); timer = null; }
+    if (Math.abs(t.clientX - sx) > 10 || Math.abs(t.clientY - sy) > 10) { reset(); armed = false; }
   }, { passive: true });
-  el.addEventListener("touchend", (e) => { if (timer) { clearTimeout(timer); timer = null; } if (fired) e.preventDefault(); });
-  el.addEventListener("click", (e) => { if (fired) { e.preventDefault(); e.stopImmediatePropagation(); fired = false; } }, true);
-  el.addEventListener("contextmenu", (e) => { e.preventDefault(); fn(); });
+  el.addEventListener("touchend", (e) => {
+    const was = armed;
+    reset(); touching = false; armed = false;
+    if (was) { e.preventDefault(); block = Date.now(); fn(); }
+  });
+  el.addEventListener("touchcancel", () => { reset(); touching = false; armed = false; });
+  el.addEventListener("click", (e) => { if (Date.now() - block < 600) { e.preventDefault(); e.stopImmediatePropagation(); } }, true);
+  el.addEventListener("contextmenu", (e) => { e.preventDefault(); if (!touching) fn(); });
 }
 // Bouton d'activité : toucher pour ouvrir, appui long pour les options.
 function activityButton(sec, cls, kids, dir) {
-  const b = h("button", { type: "button", class: cls, onclick: () => { if (menu.open) menu.close(); go(actHref(sec), dir || "left"); } }, kids);
-  longPress(b, () => actionSheet(sec));
+  const b = h("button", { type: "button", class: cls, onclick: () => { if (menu.open) menu.close(); go(actHref(sec), dir || "from-right"); } }, kids);
+  longPress(b, () => (b.closest("#menu") ? menuActions(sec, b) : actionSheet(sec)));
   return b;
+}
+// Options directement dans le menu, sous l'activité appuyée.
+function menuActions(sec, anchor) {
+  const nav = menu.querySelector(".drawer");
+  const old = nav && nav.querySelector(".m-ctx");
+  if (old) { const same = old.dataset.id === sec.id; old.remove(); if (same) return; }
+  const t = totals(opsOf(sec.id).filter(inPeriod));
+  const a = (label, fn, cls) => h("button", { type: "button", class: "m-ctx-btn" + (cls ? " " + cls : ""), text: label, onclick: fn });
+  const box = h("div", { class: "m-ctx", role: "group", "aria-label": "Options de " + sec.name, "data-id": sec.id },
+    h("div", { class: "m-ctx-head" }, h("span", { text: periodTitle() }), h("strong", { class: "num " + tone(t.net), text: arrowOf(t.net) + signed(t.net) })),
+    a("+ Ajouter une opération", () => { menu.close(); opSheet(null, sec.id); }),
+    a("Voir le détail", () => { menu.close(); go(actHref(sec), "fade"); }),
+    a("Modifier : nom, couleur, type", () => { menu.close(); sectionSheet(sec); }),
+    a(sec.pinned ? "Désépingler du tableau de bord" : "Épingler sur le tableau de bord", () => {
+      sec.pinned = !sec.pinned; save(); render("fade"); toast(sec.pinned ? "Activité épinglée" : "Activité désépinglée"); openMenu();
+    }),
+    a(sec.premium ? "Supprimer (activité protégée)" : "Supprimer l'activité", () => { menu.close(); deleteSection(sec); }, "danger"));
+  anchor.after(box);
 }
 function actionSheet(sec) {
   if (menu.open) menu.close();
@@ -1097,6 +1167,7 @@ function repartitionBlock(scopeOps) {
   const t = totals(ops);
   if (!t.rev && !t.dep && !t.inv) return null;
   const urs = urssafOf(ops);
+  const needs = ops.filter((o) => o.need && o.type !== "rev").reduce((a, o) => a + o.cents, 0);
   const left = t.net - urs;
   let reinv = 0;
   for (const sec of data.sections) {
@@ -1113,7 +1184,8 @@ function repartitionBlock(scopeOps) {
   const line = (label, value, cls) => h("div", { class: cls || "" }, h("span", { text: label }), h("strong", { class: "num", text: value }));
   const rows = h("div", { class: "an-rows num" },
     line("Encaissé", money(t.rev)),
-    line("Dépenses et investissements", (t.dep + t.inv ? "−" : "") + money(t.dep + t.inv)),
+    needs ? line("Besoins obligatoires", "−" + money(needs)) : null,
+    line(needs ? "Autres dépenses et investissements" : "Dépenses et investissements", (t.dep + t.inv - needs ? "−" : "") + money(t.dep + t.inv - needs)),
     urs ? line("Réserve URSSAF", "−" + money(urs)) : null,
     h("div", { class: "an-total" }, h("span", { text: "Reste à toi" }), h("strong", { class: "num " + tone(left), text: arrowOf(left) + signed(left) })));
   const card = h("section", { class: "card rep" }, h("div", { class: "card-head" }, h("h2", { text: "Ce que tu peux garder" })), rows);
@@ -1190,7 +1262,7 @@ function receiveSheet(p, secId) {
     if (c === null) { err.textContent = "Indique le montant reçu, supérieur à 0."; amount.focus(); return; }
     if (!isDate(date.value)) { err.textContent = "Choisis une date."; return; }
     data.pending = data.pending.filter((x) => x !== p);
-    data.ops.push({ id: p.id, sectionId: p.sectionId, type: p.type, cents: c, date: date.value, label: p.label, pay: pay.value, rec: "" });
+    data.ops.push({ id: p.id, sectionId: p.sectionId, type: p.type, cents: c, date: date.value, label: p.label, pay: pay.value, rec: "", need: !!p.need });
     if (!save()) { err.textContent = "Impossible d'enregistrer : stockage plein ou bloqué."; return; }
     render("fade"); toast(`${money(c)} reçus`);
     if (pendingList(secId).length) pendingSheet(secId); else closeSheet();
@@ -1216,15 +1288,16 @@ function recurringView() {
   const active = data.recurring.filter((r) => !r.paused);
   const out = active.filter((r) => r.type !== "rev").reduce((a, r) => a + monthlyEq(r), 0);
   const inn = active.filter((r) => r.type === "rev").reduce((a, r) => a + monthlyEq(r), 0);
+  const outNeed = active.filter((r) => r.type !== "rev" && r.need).reduce((a, r) => a + monthlyEq(r), 0);
   view.push(h("div", { class: "tiles two" },
-    h("div", { class: "tile" }, h("div", { class: "lab", text: "Sorties fixes" }), h("div", { class: "val num loss", text: "−" + money(out) }), h("span", { class: "delta flat", text: "par mois" })),
+    h("div", { class: "tile" }, h("div", { class: "lab", text: "Sorties fixes" }), h("div", { class: "val num loss", text: "−" + money(out) }), h("span", { class: "delta flat", text: outNeed ? `par mois, dont ${money(outNeed)} obligatoires` : "par mois" })),
     h("div", { class: "tile" }, h("div", { class: "lab", text: "Entrées fixes" }), h("div", { class: "val num gain", text: "+" + money(inn) }), h("span", { class: "delta flat", text: "par mois" }))));
   view.push(h("div", { class: "group" }, [...data.recurring].sort((a, b) => (a.next < b.next ? -1 : 1)).map((r) => {
     const sec = sectionById(r.sectionId);
     const sign = r.type === "rev" ? r.cents : -r.cents;
     return h("button", { type: "button", class: "row" + (r.paused ? " paused" : ""), onclick: () => recurringSheet(r) },
       sec ? secDot(sec) : null,
-      h("span", { class: "main" }, h("span", { class: "name", text: r.label || (sec ? sec.name : "") }),
+      h("span", { class: "main" }, h("span", { class: "name" }, r.need ? h("span", { class: "tag tag-need", text: "Obligatoire" }) : null, r.label || (sec ? sec.name : "")),
         h("span", { class: "sub", text: r.paused ? "En pause" : `${FREQS[r.freq]}, prochaine le ${niceDate(r.next)}` })),
       h("span", { class: "amt num " + (r.type === "inv" ? "" : tone(sign)), text: signed(sign) }));
   })));
@@ -1247,6 +1320,8 @@ function recurringSheet(r) {
   const next = h("input", { type: "date", value: r ? r.next : todayISO(), max: "2100-12-31", min: "2000-01-01" });
   const label = h("input", { maxlength: "80", autocomplete: "off", placeholder: "Ex. Loyer, Netflix, forfait mobile", value: r ? r.label : "" });
   const paused = h("input", { type: "checkbox", checked: r ? r.paused : false });
+  const needBox = h("input", { type: "checkbox", checked: r ? !!r.need : false });
+  const needWrap = h("label", { class: "check" }, needBox, h("span", { text: "Besoin obligatoire (loyer, assurance, forfait…)" }));
   const form = formWith(err,
     h("h2", { id: "sheet-title", text: editing ? "Modifier l'opération récurrente" : "Opération récurrente" }),
     types,
@@ -1255,6 +1330,7 @@ function recurringSheet(r) {
     h("label", { class: "field" }, h("span", { text: "Activité" }), select),
     h("label", { class: "field" }, h("span", { text: "Fréquence" }), freq),
     h("label", { class: "field" }, h("span", { text: editing ? "Prochaine échéance" : "Première échéance" }), next),
+    needWrap,
     editing ? h("label", { class: "check" }, paused, h("span", { text: "Mettre en pause" })) : null,
     sheetButtons(editing ? "Enregistrer" : "Ajouter", editing ? h("button", { class: "btn danger", type: "button", text: "Supprimer", onclick: () => {
       if (!confirm("Supprimer cette opération récurrente ? Les opérations déjà enregistrées restent.")) return;
@@ -1269,6 +1345,7 @@ function recurringSheet(r) {
     const checked = form.querySelector("input[type=radio]:checked");
     const fields = { sectionId: select.value, type: checked && TYPE_KEYS.includes(checked.value) ? checked.value : "dep", cents: c,
       freq: Object.keys(FREQS).includes(freq.value) ? freq.value : "month", next: next.value, day: Number(next.value.slice(8)), label: label.value.trim().slice(0, 80), paused: paused.checked };
+    fields.need = fields.type !== "rev" && needBox.checked;
     if (!sectionById(fields.sectionId)) return;
     if (editing) Object.assign(r, fields); else data.recurring.push({ id: uid(), ...fields });
     const added = applyRecurring();
@@ -1381,13 +1458,13 @@ async function shareFile(file) {
 }
 function exportCSV() {
   const num = (c) => (c / 100).toFixed(2).replace(".", ",");
-  const rows = [["Date", "Activité", "Type", "Montant (€)", "Description", "Paiement", "Statut", "Récurrent", "URSSAF estimée (€)"].map(csvCell).join(";")];
+  const rows = [["Date", "Activité", "Type", "Montant (€)", "Description", "Paiement", "Statut", "Récurrent", "Obligatoire", "URSSAF estimée (€)"].map(csvCell).join(";")];
   const all = [...data.ops.map((o) => ({ o, st: "Reçu" })), ...data.pending.map((o) => ({ o, st: "En attente, prévu le " + o.expected }))]
     .sort((a, b) => (a.o.date < b.o.date ? -1 : a.o.date > b.o.date ? 1 : 0));
   for (const { o, st } of all) {
     const sec = sectionById(o.sectionId);
     const urs = o.type === "rev" && st === "Reçu" ? num(Math.round((o.cents * rateOf(o.sectionId)) / 100)) : "";
-    rows.push([csvCell(o.date), csvCell(sec ? sec.name : ""), csvCell(TYPE_LABEL[o.type]), num(netOf(o)), csvCell(o.label), csvCell(payLabel(o.pay)), csvCell(st), csvCell(o.rec ? "Oui" : ""), urs].join(";"));
+    rows.push([csvCell(o.date), csvCell(sec ? sec.name : ""), csvCell(TYPE_LABEL[o.type]), num(netOf(o)), csvCell(o.label), csvCell(payLabel(o.pay)), csvCell(st), csvCell(o.rec ? "Oui" : ""), csvCell(o.need ? "Oui" : ""), urs].join(";"));
   }
   const file = new File(["﻿" + rows.join("\r\n")], "mes-comptes-" + todayISO() + ".csv", { type: "text/csv" });
   shareFile(file);
@@ -1432,21 +1509,51 @@ function opSheet(op, presetSection) {
   const expWrap = h("label", { class: "field" }, h("span", { text: "Versement prévu le" }), expected);
   expWrap.hidden = !wasPending;
   pendingBox.addEventListener("change", () => { expWrap.hidden = !pendingBox.checked; });
+  const needBox = h("input", { type: "checkbox", checked: op ? !!op.need : false });
+  const needWrap = h("label", { class: "check" }, needBox, h("span", { text: "Besoin obligatoire (loyer, carburant, assurance : sans ça, pas d'activité)" }));
+  // Calcul du carburant : km × consommation × prix du litre (valeurs gardées sur l'appareil).
+  const mem = (k, d) => { try { return localStorage.getItem("fuel." + k) || d; } catch (e) { return d; } };
+  const fkm = h("input", { inputmode: "decimal", autocomplete: "off", placeholder: "Ex. 120", "aria-label": "Kilomètres" });
+  const fcons = h("input", { inputmode: "decimal", autocomplete: "off", value: mem("conso", "6,5"), "aria-label": "Consommation en litres pour 100 km" });
+  const fprice = h("input", { inputmode: "decimal", autocomplete: "off", value: mem("prix", ""), placeholder: "Ex. 1,79", "aria-label": "Prix du litre" });
+  const fres = h("strong", { class: "num", text: "—" });
+  const num = (v) => { const n = parseFloat(String(v).replace(",", ".")); return Number.isFinite(n) && n > 0 ? n : null; };
+  const fuelCents = () => { const k = num(fkm.value), c = num(fcons.value), pr = num(fprice.value); return k && c && pr && k < 100000 && c < 100 && pr < 20 ? Math.round(k * c / 100 * pr * 100) : null; };
+  const fuel = h("div", { class: "fuel", hidden: true },
+    h("div", { class: "fuel-grid" },
+      h("label", null, h("span", { text: "Kilomètres" }), fkm),
+      h("label", null, h("span", { text: "L / 100 km" }), fcons),
+      h("label", null, h("span", { text: "Prix du litre (€)" }), fprice)),
+    h("div", { class: "fuel-res" }, h("span", { text: "Coût estimé" }), fres),
+    h("button", { type: "button", class: "btn small-btn primary", text: "Utiliser ce montant", onclick: () => {
+      const c = fuelCents(); if (!c) return;
+      amount.value = amountText(c);
+      if (!label.value.trim()) label.value = `Carburant (${fkm.value.trim()} km)`;
+      needBox.checked = true;
+      try { localStorage.setItem("fuel.conso", fcons.value); localStorage.setItem("fuel.prix", fprice.value); } catch (e) {}
+      fuel.hidden = true; updateHint();
+    } }),
+    h("p", { class: "hint", text: "Le prix du litre se trouve sur prix-carburants.gouv.fr pour la station la plus proche." }));
+  fuel.addEventListener("input", () => { const c = fuelCents(); fres.textContent = c ? money(c) : "—"; });
+  const fuelBtn = h("button", { type: "button", class: "link fuel-btn", text: "Calculer le carburant", onclick: () => { fuel.hidden = !fuel.hidden; if (!fuel.hidden) fkm.focus(); } });
   const urssafHint = h("p", { class: "hint urs-hint" });
   const updateHint = () => {
     const checked = form.querySelector("input[type=radio]:checked");
     const c = parseAmount(amount.value), rate = rateOf(select.value);
     urssafHint.textContent = checked && checked.value === "rev" && c && rate ? `À garder pour l'URSSAF : ${money(Math.round((c * rate) / 100))} (${pctText(rate)})` : "";
+    const out = !checked || checked.value !== "rev";
+    needWrap.hidden = !out; fuelBtn.hidden = !out; if (!out) fuel.hidden = true;
   };
   const form = formWith(err,
     h("h2", { id: "sheet-title", text: editing ? (wasPending ? "Opération à clarifier" : "Modifier l'opération") : "Nouvelle opération" }),
     types,
     h("label", { class: "field" }, h("span", { text: "Montant" }), amount),
-    err, urssafHint,
+    err, urssafHint, fuelBtn, fuel,
     h("label", { class: "field" }, h("span", { text: "Activité" }), select),
     h("label", { class: "field" }, h("span", { text: "Description (facultatif)" }), label),
     h("label", { class: "field" }, h("span", { text: "Date de l'opération" }), date),
     h("label", { class: "field" }, h("span", { text: "Moyen de paiement" }), pay),
+    needWrap,
     h("label", { class: "check" }, pendingBox, h("span", { text: "Pas encore reçu (vente à confirmer, virement à venir)" })),
     expWrap,
     sheetButtons("Enregistrer", editing ? h("button", { class: "btn danger", type: "button", text: "Supprimer",
@@ -1466,7 +1573,7 @@ function opSheet(op, presetSection) {
     if (pendingBox.checked && !isDate(expected.value)) { err.textContent = "Indique quand tu dois recevoir l'argent."; return; }
     const checked = form.querySelector("input[type=radio]:checked");
     const type = checked && TYPE_KEYS.includes(checked.value) ? checked.value : "rev";
-    const fields = { sectionId: select.value, type, cents, date: date.value, label: label.value.trim().slice(0, 80), pay: payOk(pay.value) };
+    const fields = { sectionId: select.value, type, cents, date: date.value, label: label.value.trim().slice(0, 80), pay: payOk(pay.value), need: type !== "rev" && needBox.checked };
     if (!sectionById(fields.sectionId)) return;
     data.ops = data.ops.filter((x) => x !== op);
     data.pending = data.pending.filter((x) => x !== op);
@@ -1478,6 +1585,7 @@ function opSheet(op, presetSection) {
     toast(pendingBox.checked ? "Ajoutée aux opérations à clarifier" : editing ? "Opération modifiée" : "Opération ajoutée");
   });
   openSheet(form);
+  updateHint();
   if (!editing) setTimeout(() => amount.focus(), 60);
 }
 
@@ -1542,7 +1650,7 @@ function sectionSheet(sec) {
     h("div", { class: "field" }, h("span", { text: "Quel genre d'activité ?" }), kinds),
     taxWrap, customWrap,
     taxHint,
-    h("label", { class: "check premium-check" }, prem, h("span", null, h("strong", { text: "Activité principale" }), h("span", { class: "sub-hint", text: "Couleur or ou argent, et suppression protégée par une double confirmation." }))),
+    h("label", { class: "check premium-check" }, prem, h("span", null, h("strong", { text: "Activité principale" }), h("span", { class: "sub-hint", text: "Pour tes activités de long terme : couleur premium (or, argent, écaille…) et suppression protégée par une double confirmation." }))),
     premWrap, normalPicker,
     h("label", { class: "check" }, pin, h("span", { text: "Épingler sur le tableau de bord" })),
     sheetButtons(editing ? "Enregistrer" : "Créer l'activité", editing ? h("button", { class: "btn danger", type: "button", text: "Supprimer l'activité",
@@ -1693,7 +1801,7 @@ function render(dir) {
   if (!saveOk) app.prepend(h("div", { class: "banner", role: "alert", text: "Attention : l'appli n'arrive pas à enregistrer sur cet appareil. Va dans Menu, puis Sauvegarde." }));
   app.classList.toggle("is-analyse", r.page === "analyse");
   if (dir && !REDUCED) {
-    app.classList.remove("in-left", "in-right", "in-fade");
+    app.classList.remove("in-left", "in-right", "in-fade", "in-from-left", "in-from-right");
     void app.offsetWidth; // relance l'animation
     app.classList.add("in-" + dir);
   }
