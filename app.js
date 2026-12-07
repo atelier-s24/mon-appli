@@ -5,7 +5,7 @@
 // - le texte saisi n'est jamais injecté en HTML (on crée les éléments un par un, jamais innerHTML) ;
 // - tout ce qui est chargé (stockage ou import) est revérifié champ par champ.
 
-const VERSION = "4.0";
+const VERSION = "4.0.1";
 const KEY = "monAppli.data";
 const MAX_IMPORT_BYTES = 5 * 1024 * 1024;
 const MAX_CENTS = 10000000000; // 100 millions d'euros
@@ -783,7 +783,7 @@ document.addEventListener("touchcancel", endSwipe, { passive: true });
 // ---------- Tableau de bord ----------
 function dashView() {
   const view = [...pageHeader("Dashboard", null, null, "top-dash"), pager(null), pendingChip(null), backupBanner()];
-  if (data.sections.length === 0) { view.push(firstActivityCard()); return view; }
+  if (data.sections.length === 0) { view.push(firstActivityCard(), h("div", { class: "fab-zone" }, h("button", { class: "voice-ball", type: "button", "aria-label": "Parler à l'appli", onclick: voiceSheet }, micIcon(26)))); return view; }
   view.push(periodControl(), ...heroBlock(data.ops), repartitionBlock(data.ops), lineChart(data.ops, liveSecs()));
   const pinned = liveSecs().filter((x) => x.pinned);
   view.push(h("h2", { class: "sec", text: "Épinglées" }));
