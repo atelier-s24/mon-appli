@@ -291,7 +291,7 @@ dialog#sheet::backdrop { background:rgba(17,17,17,.35); }
 .m-analyse[aria-current="page"] { background:var(--accent); color:#fff; box-shadow:0 0 0 3px var(--accent-soft); }
 .m-ico { font-size:18px; }
 .m-hint { font-size:12px; color:var(--muted); margin:6px 12px 0; }
-.m-new { width:100%; margin:0 0 10px; }
+
 #app.is-analyse .page-title { color:var(--accent); }
 #app.is-analyse .brand-rule { width:100%; margin-left:0; height:1px; }
 .an { border-color:var(--accent); }
@@ -402,3 +402,31 @@ button.pin { text-align:left; cursor:pointer; font:inherit; }
 .lead.pad { padding:12px 14px; margin:0; }
 .foot { margin:6px 0 12px; }
 [hidden] { display:none !important; }
+
+/* ===== Version 3.1 ===== */
+.prem-dot { box-shadow: 0 0 0 1px rgba(0,0,0,.15) inset; }
+.pin.premium { position:relative; border-top-width:1px; padding-top:16px; overflow:hidden; }
+.pin.premium::before { content:""; position:absolute; left:0; right:0; top:0; height:6px; background:var(--premium); }
+.pin.premium .pin-name::after { content:" ★"; color:#B8901F; }
+.pcolors { display:flex; gap:12px; flex-wrap:wrap; }
+.pcolors label { position:relative; display:flex; align-items:center; gap:8px; border:1px solid var(--hair); border-radius:999px; padding:6px 14px 6px 6px; cursor:pointer; font-weight:600; }
+.pcolors input { position:absolute; opacity:0; pointer-events:none; }
+.psw { width:30px; height:30px; border-radius:50%; box-shadow:0 0 0 1px rgba(0,0,0,.12) inset; }
+.pcolors label:has(input:checked) { border-color:var(--ink); box-shadow:0 0 0 1px var(--ink); }
+.pcolors input:focus-visible + .psw { outline:2px solid var(--accent); outline-offset:2px; }
+.premium-check { align-items:flex-start; }
+.premium-check > span { display:flex; flex-direction:column; }
+.sub-hint { font-size:13px; color:var(--muted); }
+.per100 { font-size:15px; margin:12px 0 0; padding:10px 12px; border-radius:10px; background:var(--accent-soft); }
+.rules { margin:10px 0 0; }
+.m-advisor { border:1px solid var(--accent); color:var(--accent); margin-top:8px; }
+
+/* Menu rangé par sections, séparées par un fin trait gris */
+.m-group { padding:6px 0; }
+.m-group + .m-group { border-top:1px solid var(--hair); margin-top:6px; padding-top:10px; }
+.m-apart { margin:0; padding-top:10px; }
+.drawer-foot { border-top:1px solid var(--hair); }
+.m-foot-row { display:flex; align-items:center; gap:8px; }
+.m-foot-row .m-small { flex:1; }
+.m-new { width:auto; flex:0 0 50%; margin:0; padding:10px 14px; }
+.pocket { font-size:12px; font-weight:700; margin-top:2px; }

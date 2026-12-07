@@ -5,7 +5,7 @@
 // - le texte saisi n'est jamais injecté en HTML (on crée les éléments un par un, jamais innerHTML) ;
 // - tout ce qui est chargé (stockage ou import) est revérifié champ par champ.
 
-const VERSION = "3.0";
+const VERSION = "3.1";
 const KEY = "monAppli.data";
 const MAX_IMPORT_BYTES = 5 * 1024 * 1024;
 const MAX_CENTS = 10000000000; // 100 millions d'euros
@@ -19,7 +19,13 @@ const KINDS = {
   perso: { label: "Dépenses perso", hint: "Loyer, courses, abonnements : ce n'est pas une activité qui rapporte." },
 };
 // Taux URSSAF micro-entreprise 2026 (service-public.gouv.fr) : 12,3 % vente de marchandises, 21,2 % prestations BIC.
-const TAX_PRESETS = [["0", "Pas concerné"], ["12.3", "Micro-entreprise : vente de marchandises (12,3 %)"], ["21.2", "Micro-entreprise : services, livraison (21,2 %)"], ["custom", "Autre taux"]];
+const TAX_PRESETS = [["0", "Pas concerné"], ["12.3", "Vente de marchandises (12,3 %)"], ["21.2", "Services, livraison (21,2 %)"], ["custom", "Autre taux"]];
+// Activités principales (protégées) : couleurs premium.
+const PREMIUM = {
+  gold: { label: "Or", hex: "#B8901F", grad: "linear-gradient(135deg, #F7E7A1 0%, #D4AF37 45%, #9C7A1C 100%)" },
+  silver: { label: "Argent", hex: "#8E9399", grad: "linear-gradient(135deg, #FAFBFC 0%, #C0C4C9 45%, #7D8288 100%)" },
+};
+const CONSEILLER_URL = "https://claude.ai/artifact/1kMWzyiGnuXj4VQra35V3a";
 const PAYS = { "": "Non précisé", virement: "Virement", plateforme: "Versement de la plateforme", carte: "Carte", especes: "Espèces" };
 const FREQS = { week: "Chaque semaine", month: "Chaque mois", year: "Chaque année" };
 const MONTHS = ["janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc."];
@@ -77,6 +83,11 @@ function s(tag, attrs, ...kids) {
   for (const kid of kids.flat()) if (kid != null) el.append(kid instanceof Node ? kid : document.createTextNode(String(kid)));
   return el;
 }
+function secDot(sec, cls) {
+  const d = colorDot(sec.color, cls);
+  if (sec.premium && PREMIUM[sec.premium]) { d.style.background = PREMIUM[sec.premium].grad; d.classList.add("prem-dot"); }
+  return d;
+}
 function colorDot(color, cls) {
   const d = h("span", { class: cls || "dot", "aria-hidden": "true" });
   d.style.background = color;
@@ -99,7 +110,7 @@ const okCents = (v) => { const c = Math.round(Number(v)); return Number.isFinite
 
 function clean(obj) {
   const d = { v: 4, sections: [], ops: [], pending: [], recurring: [], goals: [], notes: "", lastExport: null,
-    settings: { savePct: 20, urssafFreq: "month" }, urssafPaid: [] };
+    settings: { savePct: 20, urssafFreq: "month", reinvestRevente: 30, reinvestService: 10 }, urssafPaid: [] };
   if (!obj || typeof obj !== "object") return d;
   d.notes = str(obj.notes, 20000);
   if (isDate(obj.lastExport)) d.lastExport = obj.lastExport;
@@ -111,7 +122,8 @@ function clean(obj) {
       if (!name) continue;
       ids.add(x.id);
       d.sections.push({ id: x.id, name, color: isColor(x.color) ? x.color : COLORS[0], notes: str(x.notes, 20000), pinned: x.pinned === true,
-        kind: Object.keys(KINDS).includes(x.kind) ? x.kind : "service", rate: clampNum(x.rate, 0, 50, 0, 10), reinvest: clampNum(x.reinvest, 0, 100, 0, 1) });
+        kind: Object.keys(KINDS).includes(x.kind) ? x.kind : "service", rate: clampNum(x.rate, 0, 50, 0, 10), reinvest: clampNum(x.reinvest, 0, 100, 0, 1),
+        premium: Object.keys(PREMIUM).includes(x.premium) ? x.premium : "" });
     }
   }
   if (Array.isArray(obj.ops)) {
@@ -164,7 +176,9 @@ function clean(obj) {
     }
   }
   const st = obj.settings && typeof obj.settings === "object" ? obj.settings : {};
-  d.settings = { savePct: clampNum(st.savePct, 0, 100, 20, 1), urssafFreq: st.urssafFreq === "quarter" ? "quarter" : "month" };
+  // Règles de réinvestissement automatiques (ajustées avec le conseiller, pas par l'utilisateur).
+  d.settings = { savePct: clampNum(st.savePct, 0, 100, 20, 1), urssafFreq: st.urssafFreq === "quarter" ? "quarter" : "month",
+    reinvestRevente: clampNum(st.reinvestRevente, 0, 100, 30, 1), reinvestService: clampNum(st.reinvestService, 0, 100, 10, 1) };
   if (Array.isArray(obj.urssafPaid)) {
     for (const u of obj.urssafPaid.slice(0, 500)) {
       if (!u || typeof u !== "object" || typeof u.period !== "string" || !/^\d{4}-(\d{2}|T[1-4])$/.test(u.period) || !isDate(u.date)) continue;
@@ -346,15 +360,17 @@ function heroBlock(scopeOps) {
         pf ? h("span", { class: "prev num", text: `${full.name} : ${signed(pf.net)}` }) : null,
         p ? deltaChip(t.net, p.net, true, r.label) : null)),
     h("div", { class: "tiles" },
-      tile("rev", "Revenus", t.rev, p && p.rev, true),
+      tile("rev", "Revenus", t.rev, p && p.rev, true, t.net - urssafOf(scopeOps.filter(inPeriod))),
       tile("dep", "Dépenses", t.dep, p && p.dep, false),
       tile("inv", "Investi", t.inv, p && p.inv, null)),
   ];
 }
-function tile(type, label, cents, prev, upIsGood) {
+// Net en poche : revenus − dépenses − investi − réserve URSSAF.
+function tile(type, label, cents, prev, upIsGood, pocket) {
   return h("div", { class: "tile" },
     h("div", { class: "lab" }, h("span", { class: "swatch sw-" + type, "aria-hidden": "true" }), label),
     h("div", { class: "val num", text: money(cents) }),
+    pocket === undefined ? null : h("div", { class: "pocket num " + tone(pocket), title: "Net en poche : après dépenses, investissements et URSSAF", text: "Net " + signed(pocket) }),
     prev === null || prev === undefined ? null : deltaChip(cents, prev, upIsGood, "", true));
 }
 
@@ -452,7 +468,7 @@ function lineChart(scopeOps, parts) {
     cap.replaceChildren(h("strong", { class: tone(total[i]), text: `${arrowOf(total[i])}${bk[i].long} : ${signed(total[i])}` }));
     if (lines.length > 1) {
       cap.append(h("span", { class: "cap-parts" }, lines.filter((l) => l.values[i] !== 0).map((l) =>
-        h("span", { class: "cap-part" }, colorDot(l.sec.color, "sw"), `${l.sec.name} ${signed(l.values[i])}`))));
+        h("span", { class: "cap-part" }, secDot(l.sec, "sw"), `${l.sec.name} ${signed(l.values[i])}`))));
     }
   };
   const band = (W - L - R) / Math.max(1, bk.length - 1);
@@ -467,7 +483,7 @@ function lineChart(scopeOps, parts) {
   show(sel >= 0 ? sel : bk.length - 1);
   const legend = lines.length ? h("div", { class: "legend" },
     h("span", { class: "lg" }, h("span", { class: "lg-line" }), "Total"),
-    lines.map((l) => h("span", { class: "lg" }, colorDot(l.sec.color, "sw"), l.sec.name))) : null;
+    lines.map((l) => h("span", { class: "lg" }, secDot(l.sec, "sw"), l.sec.name))) : null;
   return h("section", { class: "card chart" },
     h("div", { class: "card-head" }, h("h2", { text: CHART_TITLE[gran] })), svg, legend, cap);
 }
@@ -611,43 +627,49 @@ function openMenu() {
   const link = (href, label, current, extra, cls) => h("a", { href, class: "m-item" + (cls ? " " + cls : ""),
     "aria-current": current ? "page" : null, onclick: () => { navDir = "fade"; menu.close(); } }, extra || null, h("span", { text: label }));
   const acts = data.sections.map((sec) => {
-    const b = activityButton(sec, "m-item m-sub", [colorDot(sec.color), h("span", { text: sec.name + (sec.pinned ? " 📌" : "") })], "fade");
+    const b = activityButton(sec, "m-item m-sub", [secDot(sec), h("span", { text: sec.name + (sec.pinned ? " 📌" : "") })], "fade");
     if (r.page === "act" && r.sec.id === sec.id) b.setAttribute("aria-current", "page");
     return b;
   });
   const pend = data.pending.length;
+  const taxed = data.sections.some((x) => x.rate > 0);
+  // Sections : les chiffres, puis l'organisation, puis l'analyse, et l'URSSAF à part en bas.
   menu.replaceChildren(h("nav", { class: "drawer", "aria-label": "Menu" },
     h("div", { class: "drawer-head" },
       h("span", { class: "drawer-title", text: "Mes comptes" }),
       h("button", { type: "button", class: "round", "aria-label": "Fermer le menu", text: "✕", onclick: () => menu.close() })),
-    h("button", { type: "button", class: "btn primary m-new", text: "+ Nouvelle opération",
-      onclick: () => { menu.close(); opSheet(null, r.page === "act" ? r.sec.id : null); } }),
-    link("#/", "Tableau de bord", r.page === "dash"),
-    link("#/activites", "Activités", r.page === "activites"),
-    acts,
-    link("#/operations", "Opérations" + (pend ? ` (${pend} à clarifier)` : ""), r.page === "operations"),
-    link("#/recurrent", "Récurrent", r.page === "recurrent"),
-    link("#/calendrier", "Calendrier", r.page === "calendrier"),
-    link("#/objectifs", "Objectifs", r.page === "objectifs"),
-    link("#/urssaf", "URSSAF", r.page === "urssaf"),
-    link("#/notes", "Notes", r.page === "notes"),
-    h("div", { class: "m-apart" },
+    h("div", { class: "m-group", role: "group", "aria-label": "Mes chiffres" },
+      link("#/", "Tableau de bord", r.page === "dash"),
+      link("#/activites", "Activités", r.page === "activites"),
+      acts,
+      link("#/operations", "Opérations" + (pend ? ` (${pend} à clarifier)` : ""), r.page === "operations"),
+      link("#/recurrent", "Récurrent", r.page === "recurrent")),
+    h("div", { class: "m-group", role: "group", "aria-label": "Organisation" },
+      link("#/calendrier", "Calendrier", r.page === "calendrier"),
+      link("#/objectifs", "Objectifs", r.page === "objectifs"),
+      link("#/notes", "Notes", r.page === "notes")),
+    h("div", { class: "m-group m-apart", role: "group", "aria-label": "Analyse et conseil" },
       link("#/analyse", "Analyse", r.page === "analyse", h("span", { class: "m-ico", "aria-hidden": "true", text: "✦" }), "m-analyse"),
-      h("p", { class: "m-hint", text: "Bilan, budget, et questions à Claude" })),
+      h("a", { class: "m-item m-advisor", href: CONSEILLER_URL, target: "_blank", rel: "noopener noreferrer" },
+        h("span", { class: "m-ico", "aria-hidden": "true", text: "💬" }), h("span", { text: "Conseiller IA" }))),
+    taxed ? h("div", { class: "m-group", role: "group", "aria-label": "Obligations" }, link("#/urssaf", "URSSAF", r.page === "urssaf", null, "m-small")) : null,
     h("div", { class: "drawer-foot" },
-      link("#/sauvegarde", "Sauvegarde et export", r.page === "sauvegarde", null, "m-small"),
+      h("div", { class: "m-foot-row" },
+        link("#/sauvegarde", "Sauvegarde et export", r.page === "sauvegarde", null, "m-small"),
+        h("button", { type: "button", class: "btn primary m-new", text: "+ Opération",
+          onclick: () => { menu.close(); opSheet(null, r.page === "act" ? r.sec.id : null); } })),
       h("p", { class: "m-version", text: "Version " + VERSION }))));
   menu.showModal();
 }
 menu.addEventListener("click", (e) => { if (e.target === menu) menu.close(); });
 
-function pageHeader(title, right, dotColor, cls) {
+function pageHeader(title, right, dotSec, cls) {
   return [
     h("header", { class: "top" + (cls ? " " + cls : "") },
       h("div", { class: "top-left" },
         h("button", { type: "button", class: "burger", "aria-label": "Ouvrir le menu", "aria-haspopup": "dialog", onclick: openMenu },
           h("span"), h("span"), h("span")),
-        h("h1", { class: "page-title" }, dotColor ? colorDot(dotColor) : null, h("span", { text: title }))),
+        h("h1", { class: "page-title" }, dotSec ? secDot(dotSec) : null, h("span", { text: title }))),
       right || null),
     h("div", { class: "brand-rule", "aria-hidden": "true" }),
   ];
@@ -715,8 +737,9 @@ function dashView() {
       const card = activityButton(sec, "pin", [
         h("span", { class: "pin-name", text: sec.name }),
         h("span", { class: "pin-val num " + tone(t.net), text: arrowOf(t.net) + signed(t.net) }),
-        h("span", { class: "pin-sub", text: periodText() })]);
+        h("span", { class: "pin-sub", text: periodText() + (sec.rate ? `, net en poche ${signed(t.net - urssafOf(opsOf(sec.id).filter(inPeriod)))}` : "") })]);
       card.style.borderTopColor = sec.color;
+      if (sec.premium && PREMIUM[sec.premium]) { card.classList.add("premium"); card.style.setProperty("--premium", PREMIUM[sec.premium].grad); }
       return card;
     })));
   }
@@ -731,7 +754,7 @@ function activitiesView() {
   view.push(h("div", { class: "group" }, data.sections.map((sec) => {
     const t = totals(opsOf(sec.id).filter(inPeriod));
     return activityButton(sec, "row", [
-      colorDot(sec.color),
+      secDot(sec),
       h("span", { class: "main" }, h("span", { class: "name", text: sec.name + (sec.pinned ? " 📌" : "") }),
         h("span", { class: "sub num", text: KINDS[sec.kind].label + (sec.rate ? `, URSSAF ${pctText(sec.rate)}` : "") })),
       h("span", { class: "amt num " + tone(t.net), text: arrowOf(t.net) + signed(t.net) }),
@@ -753,7 +776,7 @@ function operationsView() {
   view.push(h("div", { class: "chips", role: "group", "aria-label": "Filtrer par activité" },
     h("button", { type: "button", class: "chip", "aria-pressed": String(opsFilter === "all"), text: "Toutes", onclick: () => { opsFilter = "all"; render("fade"); } }),
     data.sections.map((sec) => h("button", { type: "button", class: "chip", "aria-pressed": String(opsFilter === sec.id),
-      onclick: () => { opsFilter = sec.id; render("fade"); } }, colorDot(sec.color, "sw"), sec.name))));
+      onclick: () => { opsFilter = sec.id; render("fade"); } }, secDot(sec, "sw"), sec.name))));
   const scope = opsFilter === "all" ? data.ops : opsOf(opsFilter);
   view.push(...opsList(scope, opsFilter === "all" ? null : opsFilter, opsFilter === "all"));
   view.push(fab(opsFilter === "all" ? null : opsFilter));
@@ -784,7 +807,7 @@ function opsList(all, presetId, showSection) {
     const cls = o.type === "inv" ? "" : tone(sign); // investi en noir : argent placé, pas une perte
     const sec = sectionById(o.sectionId);
     group.append(h("button", { class: "row", type: "button", onclick: () => opSheet(o) },
-      showSection && sec ? colorDot(sec.color) : null,
+      showSection && sec ? secDot(sec) : null,
       h("span", { class: "main" },
         h("span", { class: "name" }, h("span", { class: "tag tag-" + o.type, text: TYPE_LABEL[o.type] }), o.label || ""),
         h("span", { class: "sub", text: [niceDate(o.date), showSection && sec ? sec.name : "", payLabel(o.pay), o.rec ? "récurrent" : ""].filter(Boolean).join(", ") })),
@@ -863,7 +886,7 @@ function notesView() {
     view.push(h("h2", { class: "sec", text: "Notes par activité" }));
     view.push(h("div", { class: "group" }, data.sections.map((sec) => {
       const first = (sec.notes || "").split("\n").find((l) => l.trim()) || "Aucune note pour l'instant";
-      return h("a", { class: "row", href: actHref(sec, "notes") }, colorDot(sec.color),
+      return h("a", { class: "row", href: actHref(sec, "notes") }, secDot(sec),
         h("span", { class: "main" }, h("span", { class: "name", text: sec.name }), h("span", { class: "sub", text: first.slice(0, 80) })),
         h("span", { class: "chev", "aria-hidden": "true", text: "›" }));
     })));
@@ -885,6 +908,10 @@ function avgOver(ops, months) {
   for (const m of months) { const o = between(ops, m.from, m.to), x = totals(o); t.rev += x.rev; t.dep += x.dep; t.inv += x.inv; t.net += x.net; t.urs += urssafOf(o); }
   for (const k of Object.keys(t)) t[k] = Math.round(t[k] / months.length);
   return t;
+}
+// Données envoyées au conseiller, notes comprises, pour qu'il comprenne ton contexte.
+function advisorPayload() {
+  return JSON.stringify({ app: "monAppli", version: VERSION, exporteLe: new Date().toISOString(), data });
 }
 function summaryText() {
   const months = monthsBack(6, false).reverse();
@@ -913,7 +940,7 @@ function summaryText() {
 }
 function analysisView() {
   const view = [...pageHeader("Analyse", null, null, "top-analyse"),
-    h("p", { class: "lead", text: "Ton bilan, calculé à partir de tes chiffres. Rien ne quitte ton téléphone." })];
+    h("p", { class: "lead", text: "Ton bilan, calculé à partir de tes chiffres, directement sur ton téléphone." })];
   if (!data.ops.length) {
     view.push(h("div", { class: "empty" }, h("p", { text: "Ajoute quelques opérations : l'analyse apparaîtra ici." })));
   } else {
@@ -946,22 +973,22 @@ function analysisView() {
       h("div", { class: "group flat" }, data.sections
         .map((sec) => ({ sec, t: totals(opsOf(sec.id).filter((o) => o.date >= last3[2].from && o.date <= last3[0].to)) }))
         .sort((x, y) => y.t.net - x.t.net)
-        .map(({ sec, t }) => h("div", { class: "row static" }, colorDot(sec.color),
+        .map(({ sec, t }) => h("div", { class: "row static" }, secDot(sec),
           h("span", { class: "main" }, h("span", { class: "name", text: sec.name }),
             h("span", { class: "sub", text: t.rev ? `Marge : ${Math.round((t.net / t.rev) * 100)} % de ce qui entre` : "Pas de revenus sur 3 mois" })),
           h("span", { class: "amt num " + tone(t.net), text: arrowOf(t.net) + signed(t.net) }))))));
   }
   const copied = h("p", { class: "saved", "aria-live": "polite" });
   view.push(h("section", { class: "card an ask" },
-    h("div", { class: "card-head" }, h("h2", { text: "Demander à Claude" })),
-    h("p", { text: "Pour analyser une fiche de paie, faire un bilan ou poser une question, passe par Claude : envoie-lui la photo ou ta question dans le chat." }),
-    h("p", { class: "muted small", text: "« Copier mon résumé » prépare tes chiffres des 6 derniers mois (sans tes notes) pour que Claude ait le contexte. Ne le colle que dans une conversation avec Claude." }),
+    h("div", { class: "card-head" }, h("h2", { text: "Ton conseiller IA" })),
+    h("p", { text: "Pose tes questions à l'écrit ou à la voix, envoie la photo d'une fiche de paie, demande une analyse complète : ton conseiller répond avec tes vrais chiffres." }),
+    h("p", { class: "muted small", text: "1. Copie tes données. 2. Ouvre le conseiller. 3. Colle-les dans « Mes données ». Tes notes sont incluses, pour qu'il comprenne ton contexte (mois sans travail, difficultés…). À refaire quand tu veux un conseil à jour." }),
     h("div", { class: "btns" },
-      h("button", { class: "btn primary", type: "button", text: "Copier mon résumé", onclick: async () => {
-        try { await navigator.clipboard.writeText(summaryText()); copied.textContent = "Résumé copié. Colle-le dans Claude avec ta question."; }
+      h("button", { class: "btn primary", type: "button", text: "Copier mes données pour le conseiller", onclick: async () => {
+        try { await navigator.clipboard.writeText(advisorPayload()); copied.textContent = "Données copiées. Ouvre le conseiller et colle-les dans « Mes données »."; }
         catch (e) { copied.textContent = "La copie a été refusée par le téléphone."; }
       } }),
-      h("a", { class: "btn", href: "https://claude.ai/new", target: "_blank", rel: "noopener noreferrer", text: "Ouvrir Claude" })),
+      h("a", { class: "btn", href: CONSEILLER_URL, target: "_blank", rel: "noopener noreferrer", text: "Ouvrir le conseiller" })),
     copied));
   return view;
 }
@@ -991,7 +1018,7 @@ function activityView(sec, tab) {
   const view = [
     h("a", { class: "crumb", href: "#/activites", onclick: () => { navDir = "right"; }, text: "‹ Activités" }),
     ...pageHeader(sec.name, h("div", { class: "top-actions" }, pinBtn,
-      h("button", { class: "link", type: "button", text: "Modifier", onclick: () => sectionSheet(sec) })), sec.color),
+      h("button", { class: "link", type: "button", text: "Modifier", onclick: () => sectionSheet(sec) })), sec),
     tab === "resume" ? pager(sec.id) : null,
     pendingChip(sec.id),
     h("nav", { class: "tabs act-tabs", "aria-label": "Sections de l'activité" },
@@ -1035,19 +1062,22 @@ function actionSheet(sec) {
   const t = totals(opsOf(sec.id).filter(inPeriod));
   const act = (label, fn, cls) => h("button", { type: "button", class: "act-item" + (cls ? " " + cls : ""), text: label, onclick: () => { closeSheet(); fn(); } });
   openSheet(h("div", { class: "actions" },
-    h("div", { class: "act-head" }, colorDot(sec.color), h("strong", { text: sec.name }), h("span", { class: "num " + tone(t.net), text: signed(t.net) })),
+    h("div", { class: "act-head" }, secDot(sec), h("strong", { text: sec.name }), h("span", { class: "num " + tone(t.net), text: signed(t.net) })),
     act("+ Ajouter une opération", () => opSheet(null, sec.id)),
     act(sec.pinned ? "Désépingler du tableau de bord" : "Épingler sur le tableau de bord", () => {
       sec.pinned = !sec.pinned; save(); render("fade"); toast(sec.pinned ? "Activité épinglée" : "Activité désépinglée");
     }),
     act("Modifier (nom, couleur, type, URSSAF)", () => sectionSheet(sec)),
     act("Voir les opérations", () => go(actHref(sec, "operations"), "left")),
-    act("Supprimer l'activité", () => deleteSection(sec), "danger"),
+    act(sec.premium ? "Supprimer (activité protégée)" : "Supprimer l'activité", () => deleteSection(sec), "danger"),
     act("Annuler", () => {}, "cancel")));
 }
 function deleteSection(sec) {
   const n = opsOf(sec.id).length;
-  if (!confirm(`Supprimer « ${sec.name} » et ses ${n} opération${n > 1 ? "s" : ""} ? C'est définitif, sauf si tu as une sauvegarde.`)) return;
+  if (sec.premium) {
+    if (!confirm(`Veux-tu réellement supprimer « ${sec.name} » ? C'est une activité principale protégée.`)) return;
+    if (!confirm(`Es-tu vraiment sûr ? Ses ${n} opération${n > 1 ? "s" : ""} seront définitivement perdues, sauf si tu as une sauvegarde.`)) return;
+  } else if (!confirm(`Supprimer « ${sec.name} » et ses ${n} opération${n > 1 ? "s" : ""} ? C'est définitif, sauf si tu as une sauvegarde.`)) return;
   data.sections = data.sections.filter((x) => x.id !== sec.id);
   data.ops = data.ops.filter((x) => x.sectionId !== sec.id);
   data.pending = data.pending.filter((x) => x.sectionId !== sec.id);
@@ -1058,6 +1088,9 @@ function deleteSection(sec) {
 }
 
 // ---------- Ce que tu peux garder ----------
+// Méthode « se payer en premier » : obligations (URSSAF) et frais d'abord, puis réinvestissement automatique
+// selon le type d'activité, puis épargne, et le reste se dépense sans culpabilité.
+const reinvestPct = (sec) => (sec.kind === "revente" ? data.settings.reinvestRevente : sec.kind === "service" ? data.settings.reinvestService : 0);
 // Encaissé − sorties − réserve URSSAF = reste à toi ; puis réinvestissement, épargne et argent dépensable.
 function repartitionBlock(scopeOps) {
   const ops = scopeOps.filter(inPeriod);
@@ -1067,10 +1100,11 @@ function repartitionBlock(scopeOps) {
   const left = t.net - urs;
   let reinv = 0;
   for (const sec of data.sections) {
-    if (sec.kind !== "revente" || !sec.reinvest) continue;
+    const pct = reinvestPct(sec);
+    if (!pct) continue;
     const so = ops.filter((o) => o.sectionId === sec.id);
     const after = totals(so).net - urssafOf(so);
-    if (after > 0) reinv += Math.round((after * sec.reinvest) / 100);
+    if (after > 0) reinv += Math.round((after * pct) / 100);
   }
   reinv = Math.min(reinv, Math.max(0, left));
   const base = Math.max(0, left - reinv);
@@ -1088,9 +1122,16 @@ function repartitionBlock(scopeOps) {
     return card;
   }
   const parts = [["reinv", "À réinvestir", reinv], ["save", `À épargner (${data.settings.savePct} %)`, saveAmt], ["spend", "Tu peux dépenser", spend]].filter((x) => x[2] > 0);
-  const bar = h("div", { class: "split", "aria-hidden": "true" }, parts.map(([k, , v]) => { const sp = h("span", { class: "sp-" + k }); sp.style.flexGrow = String(v); return sp; }));
-  card.append(bar, h("div", { class: "split-legend" }, parts.map(([k, label, v]) =>
+  card.append(h("div", { class: "split", "aria-hidden": "true" }, parts.map(([k, , v]) => { const sp = h("span", { class: "sp-" + k }); sp.style.flexGrow = String(v); return sp; })));
+  card.append(h("div", { class: "split-legend" }, parts.map(([k, label, v]) =>
     h("div", { class: "sl" }, h("span", { class: "sl-dot sp-" + k, "aria-hidden": "true" }), h("span", { text: label }), h("strong", { class: "num" + (k === "spend" ? " gain" : ""), text: money(v) })))));
+  if (t.rev > 0) {
+    const per = (v) => Math.round((Math.max(0, v) / t.rev) * 100);
+    const bits = [urs ? `${per(urs)} € d'URSSAF` : "", t.dep + t.inv ? `${per(t.dep + t.inv)} € de frais` : "", reinv ? `${per(reinv)} € à réinvestir` : "",
+      saveAmt ? `${per(saveAmt)} € d'épargne` : "", `${per(spend)} € pour toi`].filter(Boolean);
+    card.append(h("p", { class: "per100", text: "Sur 100 € encaissés : " + bits.join(", ") + "." }));
+  }
+  card.append(h("p", { class: "hint rules", text: `Règles automatiques : ${data.settings.reinvestRevente} % du bénéfice d'achat-revente et ${data.settings.reinvestService} % de celui des services sont réinvestis, puis ${data.settings.savePct} % du reste est épargné. Ton conseiller te dira quand les ajuster.` }));
   return card;
 }
 
@@ -1182,7 +1223,7 @@ function recurringView() {
     const sec = sectionById(r.sectionId);
     const sign = r.type === "rev" ? r.cents : -r.cents;
     return h("button", { type: "button", class: "row" + (r.paused ? " paused" : ""), onclick: () => recurringSheet(r) },
-      sec ? colorDot(sec.color) : null,
+      sec ? secDot(sec) : null,
       h("span", { class: "main" }, h("span", { class: "name", text: r.label || (sec ? sec.name : "") }),
         h("span", { class: "sub", text: r.paused ? "En pause" : `${FREQS[r.freq]}, prochaine le ${niceDate(r.next)}` })),
       h("span", { class: "amt num " + (r.type === "inv" ? "" : tone(sign)), text: signed(sign) }));
@@ -1295,7 +1336,7 @@ function urssafView() {
           : h("button", { type: "button", class: "btn small-btn primary", text: "J'ai payé", onclick: () => urssafPaySheet(x) }));
     }) : [h("p", { class: "lead pad", text: "Pas encore de revenu soumis à cotisations." })]));
     view.push(h("h2", { class: "sec", text: "Tes activités concernées" }));
-    view.push(h("div", { class: "group" }, taxed.map((x) => h("div", { class: "row static" }, colorDot(x.color),
+    view.push(h("div", { class: "group" }, taxed.map((x) => h("div", { class: "row static" }, secDot(x),
       h("span", { class: "main" }, h("span", { class: "name", text: x.name }), h("span", { class: "sub", text: KINDS[x.kind].label })),
       h("span", { class: "amt num", text: pctText(x.rate) })))));
   }
@@ -1470,17 +1511,24 @@ function sectionSheet(sec) {
   const custom = h("input", { inputmode: "decimal", autocomplete: "off", placeholder: "Ex. 10,6", "aria-label": "Taux en pourcentage", value: sec && preset === "custom" ? String(sec.rate).replace(".", ",") : "" });
   const customWrap = h("label", { class: "field" }, h("span", { text: "Taux URSSAF (%)" }), custom);
   customWrap.hidden = preset !== "custom";
-  const reinvest = h("input", { type: "range", min: "0", max: "100", step: "5", value: String(sec ? sec.reinvest || 50 : 50), "aria-label": "Part à réinvestir" });
-  const reinvestOut = h("strong", { class: "num", text: reinvest.value + " %" });
-  reinvest.addEventListener("input", () => { reinvestOut.textContent = reinvest.value + " %"; });
-  const reinvestWrap = h("div", { class: "field" }, h("span", { text: "Part du bénéfice à réinvestir (stock, matériel)" }), h("div", { class: "range" }, reinvest, reinvestOut));
-  const taxWrap = h("label", { class: "field" }, h("span", { text: "Statut URSSAF" }), tax);
+  // Activité principale : protégée (double confirmation pour la supprimer) et couleurs premium.
+  const prem = h("input", { type: "checkbox", checked: sec ? !!sec.premium : false });
+  const premName = "p-" + uid();
+  const premPicker = h("div", { class: "pcolors", role: "radiogroup", "aria-label": "Couleur premium" },
+    Object.entries(PREMIUM).map(([k, v]) => {
+      const sw = h("span", { class: "psw" }); sw.style.background = v.grad;
+      return h("label", null, h("input", { type: "radio", name: premName, value: k, checked: (sec && sec.premium ? sec.premium : "gold") === k }), sw, h("span", { text: v.label }));
+    }));
+  const normalPicker = h("div", { class: "field" }, h("span", { text: "Couleur" }), colorPicker(sec ? sec.color : COLORS[data.sections.length % COLORS.length]));
+  const premWrap = h("div", { class: "field" }, h("span", { text: "Couleur premium" }), premPicker);
+  const syncPrem = () => { premWrap.hidden = !prem.checked; normalPicker.hidden = prem.checked; };
+  prem.addEventListener("change", syncPrem);
+  const taxWrap = h("label", { class: "field" }, h("span", { text: "Statut URSSAF (micro-entreprise)" }), tax);
   const taxHint = h("p", { class: "hint", text: "Vinted avec tes propres affaires : « Pas concerné ». Micro-entreprise : le taux est appliqué à chaque revenu pour te dire quoi garder de côté." });
   let taxTouched = editing;
   tax.addEventListener("change", () => { taxTouched = true; customWrap.hidden = tax.value !== "custom"; });
   const syncKind = () => {
     const k = (kinds.querySelector("input:checked") || {}).value || "service";
-    reinvestWrap.hidden = k !== "revente";
     taxWrap.hidden = k === "perso";
     taxHint.hidden = k === "perso";
     if (!taxTouched) { tax.value = k === "revente" ? "12.3" : k === "perso" ? "0" : "21.2"; customWrap.hidden = true; }
@@ -1494,8 +1542,8 @@ function sectionSheet(sec) {
     h("div", { class: "field" }, h("span", { text: "Quel genre d'activité ?" }), kinds),
     taxWrap, customWrap,
     taxHint,
-    reinvestWrap,
-    h("div", { class: "field" }, h("span", { text: "Couleur" }), colorPicker(sec ? sec.color : COLORS[data.sections.length % COLORS.length])),
+    h("label", { class: "check premium-check" }, prem, h("span", null, h("strong", { text: "Activité principale" }), h("span", { class: "sub-hint", text: "Couleur or ou argent, et suppression protégée par une double confirmation." }))),
+    premWrap, normalPicker,
     h("label", { class: "check" }, pin, h("span", { text: "Épingler sur le tableau de bord" })),
     sheetButtons(editing ? "Enregistrer" : "Créer l'activité", editing ? h("button", { class: "btn danger", type: "button", text: "Supprimer l'activité",
       onclick: () => deleteSection(sec) }) : null));
@@ -1514,15 +1562,16 @@ function sectionSheet(sec) {
         if (!Number.isFinite(rate)) { err.textContent = "Indique un taux entre 0 et 50, par exemple 10,6."; custom.focus(); return; }
       } else rate = clampNum(tax.value, 0, 50, 0, 10);
     }
-    const fields = { name: n, color: pickedColor(form), pinned: pin.checked, kind: Object.keys(KINDS).includes(kind) ? kind : "service",
-      rate, reinvest: kind === "revente" ? clampNum(reinvest.value, 0, 100, 50, 1) : 0 };
+    const pk = prem.checked ? ((premPicker.querySelector("input:checked") || {}).value || "gold") : "";
+    const fields = { name: n, color: pk && PREMIUM[pk] ? PREMIUM[pk].hex : pickedColor(form), premium: PREMIUM[pk] ? pk : "", pinned: pin.checked,
+      kind: Object.keys(KINDS).includes(kind) ? kind : "service", rate };
     if (editing) Object.assign(sec, fields);
     else data.sections.push({ id: uid(), notes: "", ...fields });
     if (!save()) { err.textContent = "Impossible d'enregistrer : stockage plein ou bloqué."; return; }
     closeSheet(); render("fade"); toast(editing ? "Activité modifiée" : "Activité créée");
   });
   openSheet(form);
-  syncKind();
+  syncKind(); syncPrem();
   if (!editing) setTimeout(() => name.focus(), 60);
 }
 
