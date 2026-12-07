@@ -5,7 +5,7 @@
 // - le texte saisi n'est jamais injecté en HTML (on crée les éléments un par un, jamais innerHTML) ;
 // - tout ce qui est chargé (stockage ou import) est revérifié champ par champ.
 
-const VERSION = "3.2";
+const VERSION = "4.0";
 const KEY = "monAppli.data";
 const MAX_IMPORT_BYTES = 5 * 1024 * 1024;
 const MAX_CENTS = 10000000000; // 100 millions d'euros
@@ -134,7 +134,7 @@ function clean(obj) {
       ids.add(x.id);
       d.sections.push({ id: x.id, name, color: isColor(x.color) ? x.color : COLORS[0], notes: str(x.notes, 20000), pinned: x.pinned === true,
         kind: Object.keys(KINDS).includes(x.kind) ? x.kind : "service", rate: clampNum(x.rate, 0, 50, 0, 10), reinvest: clampNum(x.reinvest, 0, 100, 0, 1),
-        premium: Object.keys(PREMIUM).includes(x.premium) ? x.premium : "" });
+        premium: Object.keys(PREMIUM).includes(x.premium) ? x.premium : "", archived: x.archived === true });
     }
   }
   if (Array.isArray(obj.ops)) {
@@ -226,7 +226,7 @@ function applyRecurring() {
   const today = todayISO();
   let added = 0;
   for (const r of data.recurring) {
-    if (r.paused || !data.sections.some((x) => x.id === r.sectionId)) continue;
+    if (r.paused || !data.sections.some((x) => x.id === r.sectionId && !x.archived)) continue;
     let guard = 0;
     while (r.next <= today && guard++ < 400) {
       data.ops.push({ id: uid(), sectionId: r.sectionId, type: r.type, cents: r.cents, date: r.next, label: r.label, pay: "", rec: r.id, need: !!r.need });
@@ -633,11 +633,19 @@ let navDir = "fade";
 function go(hash, dir) { navDir = dir || "fade"; if (location.hash === hash) render(navDir); else location.hash = hash; }
 
 const menu = document.getElementById("menu");
+// Le Dashboard : l'entrée principale, avec le résultat du mois.
+function dashLink(current) {
+  const r = { from: isoOf(new Date(new Date().getFullYear(), new Date().getMonth(), 1)), to: todayISO() };
+  const net = totals(between(data.ops, r.from, r.to)).net;
+  return h("a", { href: "#/", class: "m-dash", "aria-current": current ? "page" : null, onclick: () => { navDir = "fade"; menu.close(); } },
+    h("span", { class: "m-dash-title", text: "Dashboard" }),
+    h("span", { class: "m-dash-sub num", text: `${capFirst(MONTHS_LONG[new Date().getMonth()])} : ${arrowOf(net)}${signed(net)}` }));
+}
 function openMenu() {
   const r = currentRoute();
   const link = (href, label, current, extra, cls) => h("a", { href, class: "m-item" + (cls ? " " + cls : ""),
     "aria-current": current ? "page" : null, onclick: () => { navDir = "fade"; menu.close(); } }, extra || null, h("span", { text: label }));
-  const acts = data.sections.map((sec) => {
+  const acts = liveSecs().map((sec) => {
     const b = activityButton(sec, "m-item m-sub", [secDot(sec), h("span", { text: sec.name }), sec.pinned ? pinIcon() : null], "fade");
     if (r.page === "act" && r.sec.id === sec.id) b.setAttribute("aria-current", "page");
     return b;
@@ -651,7 +659,7 @@ function openMenu() {
       h("button", { type: "button", class: "round", "aria-label": "Fermer le menu", text: "✕", onclick: () => menu.close() })),
     h("p", { class: "m-tip", text: "Appui long sur une activité pour ses options." }),
     h("div", { class: "m-group", role: "group", "aria-label": "Mes chiffres" },
-      link("#/", "Tableau de bord", r.page === "dash"),
+      dashLink(r.page === "dash"),
       link("#/activites", "Activités", r.page === "activites"),
       acts,
       link("#/recurrent", "Récurrent", r.page === "recurrent")),
@@ -686,7 +694,13 @@ function pageHeader(title, right, dotSec, cls) {
   ];
 }
 function fab(sectionId) {
-  return h("button", { class: "fab", type: "button", text: "+ Opération", onclick: () => opSheet(null, sectionId) });
+  return h("div", { class: "fab-zone" },
+    h("button", { class: "fab", type: "button", text: "+ Opération", onclick: () => opSheet(null, sectionId) }),
+    h("button", { class: "voice-ball", type: "button", "aria-label": "Parler à l'appli", onclick: voiceSheet }, micIcon(26)));
+}
+function archBtn() {
+  const n = archivedSecs().length;
+  return n ? h("button", { type: "button", class: "arch-btn", onclick: archivedSheet }, h("span", { text: "Activités archivées" }), h("span", { class: "arch-count", text: String(n) })) : null;
 }
 function firstActivityCard() {
   return h("div", { class: "empty" },
@@ -695,11 +709,11 @@ function firstActivityCard() {
 }
 
 // Glisser vers la gauche : tableau de bord → activités épinglées (ou toutes s'il n'y en a pas).
-const swipeOrder = () => { const p = data.sections.filter((x) => x.pinned); return p.length ? p : data.sections; };
+const swipeOrder = () => { const live = liveSecs(), p = live.filter((x) => x.pinned); return p.length ? p : live; };
 function pager(currentId) {
   const order = swipeOrder();
   if (!order.length) return null;
-  const dots = [h("span", { class: "pg" + (currentId === null ? " on" : ""), title: "Tableau de bord" })];
+  const dots = [h("span", { class: "pg" + (currentId === null ? " on" : ""), title: "Dashboard" })];
   for (const sec of order) {
     const d = h("span", { class: "pg" + (currentId === sec.id ? " on" : ""), title: sec.name });
     if (currentId === sec.id) d.style.background = sec.color;
@@ -768,10 +782,10 @@ document.addEventListener("touchcancel", endSwipe, { passive: true });
 
 // ---------- Tableau de bord ----------
 function dashView() {
-  const view = [...pageHeader("Mes comptes"), pager(null), pendingChip(null), backupBanner()];
+  const view = [...pageHeader("Dashboard", null, null, "top-dash"), pager(null), pendingChip(null), backupBanner()];
   if (data.sections.length === 0) { view.push(firstActivityCard()); return view; }
-  view.push(periodControl(), ...heroBlock(data.ops), repartitionBlock(data.ops), lineChart(data.ops, data.sections));
-  const pinned = data.sections.filter((x) => x.pinned);
+  view.push(periodControl(), ...heroBlock(data.ops), repartitionBlock(data.ops), lineChart(data.ops, liveSecs()));
+  const pinned = liveSecs().filter((x) => x.pinned);
   view.push(h("h2", { class: "sec", text: "Épinglées" }));
   if (!pinned.length) {
     view.push(h("p", { class: "lead", text: "Appuie longuement sur une activité pour l'épingler ici, puis glisse vers la gauche pour passer de l'une à l'autre." }));
@@ -787,6 +801,7 @@ function dashView() {
       return card;
     })));
   }
+  view.push(forecastBlock());
   view.push(fab(null));
   return view;
 }
@@ -794,8 +809,8 @@ function dashView() {
 // ---------- Activités ----------
 function activitiesView() {
   const view = [...pageHeader("Activités"), periodControl()];
-  if (data.sections.length === 0) { view.push(firstActivityCard()); return view; }
-  view.push(h("div", { class: "group" }, data.sections.map((sec) => {
+  if (liveSecs().length === 0) { view.push(firstActivityCard()); if (archivedSecs().length) view.push(archBtn()); return view; }
+  view.push(h("div", { class: "group" }, liveSecs().map((sec) => {
     const t = totals(opsOf(sec.id).filter(inPeriod));
     return activityButton(sec, "row", [
       secDot(sec),
@@ -807,6 +822,7 @@ function activitiesView() {
   view.push(h("p", { class: "foot", text: "Appui long sur une activité, puis relâche : épingler, ajouter une opération, modifier, supprimer." }));
   view.push(h("a", { class: "all-ops", href: "#/operations", text: "Voir toutes les opérations ›" }));
   view.push(h("button", { class: "add-act", type: "button", text: "Ajouter une activité", onclick: () => sectionSheet() }));
+  view.push(archBtn());
   view.push(fab(null));
   return view;
 }
@@ -820,7 +836,7 @@ function operationsView() {
   view.push(periodControl());
   view.push(h("div", { class: "chips", role: "group", "aria-label": "Filtrer par activité" },
     h("button", { type: "button", class: "chip", "aria-pressed": String(opsFilter === "all"), text: "Toutes", onclick: () => { opsFilter = "all"; render("fade"); } }),
-    data.sections.map((sec) => h("button", { type: "button", class: "chip", "aria-pressed": String(opsFilter === sec.id),
+    liveSecs().map((sec) => h("button", { type: "button", class: "chip", "aria-pressed": String(opsFilter === sec.id),
       onclick: () => { opsFilter = sec.id; render("fade"); } }, secDot(sec, "sw"), sec.name))));
   const scope = opsFilter === "all" ? data.ops : opsOf(opsFilter);
   view.push(...opsList(scope, opsFilter === "all" ? null : opsFilter, opsFilter === "all"));
@@ -892,7 +908,7 @@ function goalsView() {
   range.addEventListener("change", () => { data.settings.savePct = clampNum(range.value, 0, 100, 20, 1); save(); toast("Part d'épargne : " + data.settings.savePct + " %"); });
   const view = [...pageHeader("Objectifs"), h("p", { class: "lead", text: "Fixe un montant et une date : l'appli te dit combien mettre de côté chaque mois." }),
     h("section", { class: "card" }, h("div", { class: "field" }, h("span", { text: "Part de ce qui te reste à mettre de côté chaque mois" }), h("div", { class: "range" }, range, out)),
-      h("p", { class: "hint", text: "Utilisée dans « Ce que tu peux garder », sur le tableau de bord." }))];
+      h("p", { class: "hint", text: "Utilisée dans « Ce que tu peux garder », sur le dashboard." }))];
   if (!data.goals.length) {
     view.push(h("div", { class: "empty" },
       h("p", { text: "Aucun objectif pour l'instant. Par exemple : mariage, 10 000 € d'ici juin 2028." }),
@@ -929,7 +945,7 @@ function notesView() {
   const view = [...pageHeader("Notes"), ...notesBlock(() => data.notes, (v) => { data.notes = v; }, "Notes générales")];
   if (data.sections.length) {
     view.push(h("h2", { class: "sec", text: "Notes par activité" }));
-    view.push(h("div", { class: "group" }, data.sections.map((sec) => {
+    view.push(h("div", { class: "group" }, liveSecs().map((sec) => {
       const first = (sec.notes || "").split("\n").find((l) => l.trim()) || "Aucune note pour l'instant";
       return h("a", { class: "row", href: actHref(sec, "notes") }, secDot(sec),
         h("span", { class: "main" }, h("span", { class: "name", text: sec.name }), h("span", { class: "sub", text: first.slice(0, 80) })),
@@ -1015,7 +1031,7 @@ function analysisView() {
         text: `${goalsMonthly <= base * 0.2 ? "▲" : "▼"} Tes objectifs demandent ${money(goalsMonthly)} par mois : ${goalsMonthly <= base * 0.2 ? "c'est dans ta capacité d'épargne." : "c'est plus que ta capacité d'épargne estimée."}` }) : null));
     view.push(h("section", { class: "card an" },
       h("div", { class: "card-head" }, h("h2", { text: "Tes activités sur 3 mois" })),
-      h("div", { class: "group flat" }, data.sections
+      h("div", { class: "group flat" }, liveSecs()
         .map((sec) => ({ sec, t: totals(opsOf(sec.id).filter((o) => o.date >= last3[2].from && o.date <= last3[0].to)) }))
         .sort((x, y) => y.t.net - x.t.net)
         .map(({ sec, t }) => h("div", { class: "row static" }, secDot(sec),
@@ -1064,7 +1080,9 @@ function activityView(sec, tab) {
     h("a", { class: "crumb", href: "#/activites", onclick: () => { navDir = "right"; }, text: "‹ Activités" }),
     ...pageHeader(sec.name, h("div", { class: "top-actions" }, pinBtn,
       h("button", { class: "link", type: "button", text: "Modifier", onclick: () => sectionSheet(sec) })), sec),
-    tab === "resume" ? pager(sec.id) : null,
+    tab === "resume" && !sec.archived ? pager(sec.id) : null,
+    sec.archived ? h("div", { class: "banner", role: "status" }, h("span", { text: "Activité archivée : elle n'apparaît plus dans tes listes." }),
+      h("button", { class: "link", type: "button", text: "Relancer", onclick: () => reviveSection(sec) })) : null,
     pendingChip(sec.id),
     h("nav", { class: "tabs act-tabs", "aria-label": "Sections de l'activité" },
       ACT_TABS.map(([k, label]) => h("a", { href: actHref(sec, k), "aria-current": k === tab ? "page" : null, text: label, onclick: () => { navDir = "fade"; } }))),
@@ -1121,9 +1139,10 @@ function menuActions(sec, anchor) {
     a("+ Ajouter une opération", () => { menu.close(); opSheet(null, sec.id); }),
     a("Voir le détail", () => { menu.close(); go(actHref(sec), "fade"); }),
     a("Modifier : nom, couleur, type", () => { menu.close(); sectionSheet(sec); }),
-    a(sec.pinned ? "Désépingler du tableau de bord" : "Épingler sur le tableau de bord", () => {
+    a(sec.pinned ? "Désépingler du dashboard" : "Épingler sur le dashboard", () => {
       sec.pinned = !sec.pinned; save(); render("fade"); toast(sec.pinned ? "Activité épinglée" : "Activité désépinglée"); openMenu();
     }),
+    a("Archiver (garder l'historique)", () => archiveSection(sec)),
     a(sec.premium ? "Supprimer (activité protégée)" : "Supprimer l'activité", () => { menu.close(); deleteSection(sec); }, "danger"));
   anchor.after(box);
 }
@@ -1134,11 +1153,12 @@ function actionSheet(sec) {
   openSheet(h("div", { class: "actions" },
     h("div", { class: "act-head" }, secDot(sec), h("strong", { text: sec.name }), h("span", { class: "num " + tone(t.net), text: signed(t.net) })),
     act("+ Ajouter une opération", () => opSheet(null, sec.id)),
-    act(sec.pinned ? "Désépingler du tableau de bord" : "Épingler sur le tableau de bord", () => {
+    act(sec.pinned ? "Désépingler du dashboard" : "Épingler sur le dashboard", () => {
       sec.pinned = !sec.pinned; save(); render("fade"); toast(sec.pinned ? "Activité épinglée" : "Activité désépinglée");
     }),
     act("Modifier (nom, couleur, type, URSSAF)", () => sectionSheet(sec)),
     act("Voir les opérations", () => go(actHref(sec, "operations"), "left")),
+    act("Archiver (garder l'historique, retirer de l'écran)", () => archiveSection(sec)),
     act(sec.premium ? "Supprimer (activité protégée)" : "Supprimer l'activité", () => deleteSection(sec), "danger"),
     act("Annuler", () => {}, "cancel")));
 }
@@ -1309,11 +1329,11 @@ function recurringSheet(r) {
   const err = h("p", { class: "err", role: "alert" });
   const amount = h("input", { class: "amount num", inputmode: "decimal", autocomplete: "off", placeholder: "0,00 €", "aria-label": "Montant en euros", value: r ? amountText(r.cents) : "" });
   const typeName = "rt-" + uid();
-  const perso = data.sections.find((x) => x.kind === "perso");
-  const sid = r ? r.sectionId : (perso || data.sections[0]).id;
+  const perso = liveSecs().find((x) => x.kind === "perso");
+  const sid = r ? r.sectionId : (perso || liveSecs()[0] || data.sections[0]).id;
   const types = h("div", { class: "types", role: "radiogroup", "aria-label": "Type" },
     TYPE_KEYS.map((k) => h("label", null, h("input", { type: "radio", name: typeName, value: k, checked: (r ? r.type : "dep") === k }), h("span", { text: k === "inv" ? "Investi" : TYPE_LABEL[k] }))));
-  const select = h("select", { "aria-label": "Activité" }, data.sections.map((x) => h("option", { value: x.id, text: x.name })));
+  const select = h("select", { "aria-label": "Activité" }, liveSecs().filter((x) => true).concat(r && sectionById(r.sectionId) && sectionById(r.sectionId).archived ? [sectionById(r.sectionId)] : []).map((x) => h("option", { value: x.id, text: x.name })));
   select.value = sid;
   const freq = h("select", { "aria-label": "Fréquence" }, Object.entries(FREQS).map(([k, l]) => h("option", { value: k, text: l })));
   freq.value = r ? r.freq : "month";
@@ -1470,6 +1490,286 @@ function exportCSV() {
   shareFile(file);
 }
 
+// ---------- Activités archivées ----------
+const liveSecs = () => data.sections.filter((x) => !x.archived);
+const archivedSecs = () => data.sections.filter((x) => x.archived);
+function archiveSection(sec) {
+  sec.archived = true;
+  save(); closeSheet(); if (menu.open) menu.close();
+  toast(`${sec.name} est archivée`);
+  const r = currentRoute();
+  if (r.page === "act" && r.sec.id === sec.id) go("#/activites", "right"); else render("fade");
+}
+function reviveSection(sec) {
+  sec.archived = false;
+  save(); closeSheet(); toast(`${sec.name} est relancée`);
+  go(actHref(sec), "from-right");
+}
+function archivedSheet() {
+  const list = archivedSecs();
+  if (!list.length) { closeSheet(); toast("Aucune activité archivée"); return; }
+  openSheet(h("div", null,
+    h("h2", { id: "sheet-title", text: "Activités archivées" }),
+    h("p", { class: "hint", text: "Mises de côté avec tout leur historique. Relance-les quand tu veux : tu retrouves tout comme avant." }),
+    h("div", { class: "arch-list" }, list.map((sec) => {
+      const ops = opsOf(sec.id), t = totals(ops);
+      const last = ops.reduce((m, o) => (o.date > m ? o.date : m), "");
+      const card = h("div", { class: "arch" + (sec.premium ? " premium" : "") },
+        h("div", { class: "arch-top" }, secDot(sec), h("strong", { text: sec.name }), h("span", { class: "arch-kind", text: KINDS[sec.kind].label })),
+        h("div", { class: "arch-nums num" },
+          h("span", null, "Bénéfice total ", h("b", { class: tone(t.net), text: signed(t.net) })),
+          h("span", { text: `${ops.length} opération${ops.length > 1 ? "s" : ""}${last ? ", dernière le " + niceDate(last) : ""}` })),
+        h("div", { class: "btns" },
+          h("button", { type: "button", class: "btn primary small-btn", text: "Relancer", onclick: () => reviveSection(sec) }),
+          h("button", { type: "button", class: "btn danger small-btn", text: "Supprimer définitivement", onclick: () => deleteSection(sec) })));
+      if (sec.premium && PREMIUM[sec.premium]) card.style.setProperty("--premium", PREMIUM[sec.premium].grad);
+      return card;
+    })),
+    h("div", { class: "btns sheet-close" }, h("button", { class: "btn", type: "button", text: "Fermer", onclick: closeSheet }))));
+}
+
+// ---------- Prévision ----------
+// Prolonge la tendance de chaque activité selon son type : un service stagne, l'achat-revente se capitalise
+// quand le bénéfice est réinvesti, une activité sans revenu depuis 2 mois est considérée à l'arrêt.
+function monthRange(off) {
+  const t = new Date(), a = new Date(t.getFullYear(), t.getMonth() + off, 1), b = new Date(t.getFullYear(), t.getMonth() + off + 1, 0);
+  return { from: isoOf(a), to: isoOf(b), m: a.getMonth(), y: a.getFullYear() };
+}
+// Fenêtre : les 6 derniers mois. Dès le 15 du mois, le mois en cours compte, extrapolé au mois entier.
+function fcWindow() {
+  const d = new Date(), day = d.getDate(), dim = new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate();
+  return day >= 15 ? { offs: [-5, -4, -3, -2, -1, 0], scale: dim / day } : { offs: [-6, -5, -4, -3, -2, -1], scale: 1 };
+}
+function forecastSection(sec) {
+  const past = [], w = fcWindow();
+  for (const off of w.offs) {
+    const r = monthRange(off), x = totals(between(opsOf(sec.id), r.from, r.to)), k = off === 0 ? w.scale : 1;
+    past.push({ net: Math.round(x.net * k), rev: Math.round(x.rev * k) });
+  }
+  const revs = past.map((p) => p.rev), nets = past.map((p) => p.net);
+  const sum = (a) => a.reduce((s, v) => s + v, 0);
+  const out = [];
+  let trend = "stable", why = "";
+  if (sec.kind === "perso") {
+    const base = Math.round((nets[5] * 0.5 + nets[4] * 0.3 + nets[3] * 0.2));
+    for (let k = 1; k <= 6; k++) out.push(base);
+    trend = "dépenses"; why = "Moyenne de tes dépenses récentes.";
+  } else if (revs[5] === 0 && revs[4] === 0) {
+    for (let k = 1; k <= 6; k++) out.push(0);
+    trend = "arrêt"; why = opsOf(sec.id).length ? "Aucun revenu depuis 2 mois : prévision à zéro." : "Pas encore d'opération : prévision à zéro pour l'instant.";
+  } else if (sec.kind === "revente") {
+    const ratios = [];
+    for (let i = 3; i <= 5; i++) if (revs[i] > 0 && revs[i - 1] > 0) ratios.push(revs[i] / revs[i - 1]);
+    let g = ratios.length ? Math.exp(sum(ratios.map(Math.log)) / ratios.length) : 1;
+    g = Math.min(1.8, Math.max(0.7, g));
+    const margin = sum(revs) ? Math.max(-1, Math.min(1, sum(nets) / sum(revs))) : 0;
+    let rev = (revs[5] + revs[4]) / 2;
+    for (let k = 1; k <= 6; k++) { rev *= 1 + (g - 1) * Math.pow(0.85, k - 1); out.push(Math.round(rev * margin)); }
+    trend = g > 1.05 ? "hausse" : g < 0.95 ? "baisse" : "stable";
+    why = g > 1.05 ? `Tes ventes grimpent d'environ ${Math.round((g - 1) * 100)} % par mois : en réinvestissant, la croissance continue en ralentissant peu à peu.`
+      : g < 0.95 ? `Tes ventes baissent d'environ ${Math.round((1 - g) * 100)} % par mois.` : "Tes ventes sont stables d'un mois à l'autre.";
+  } else {
+    const base = nets[5] * 0.5 + nets[4] * 0.3 + nets[3] * 0.2;
+    const xm = 2.5, ym = sum(nets) / 6;
+    let num = 0, den = 0;
+    nets.forEach((v, i) => { num += (i - xm) * (v - ym); den += (i - xm) ** 2; });
+    const slope = den ? num / den : 0;
+    for (let k = 1; k <= 6; k++) out.push(Math.round(base + slope * 0.3 * k));
+    trend = slope > Math.abs(base) * 0.05 ? "hausse" : slope < -Math.abs(base) * 0.05 ? "baisse" : "stable";
+    why = "Activité de service : elle suit ton temps de travail, donc la prévision reste proche de ton rythme actuel.";
+  }
+  return { past: nets, future: out, trend, why };
+}
+function forecastBlock() {
+  const secs = liveSecs();
+  if (!secs.length || !data.ops.length) return null;
+  const f = secs.map((sec) => ({ sec, ...forecastSection(sec) }));
+  if (f.every((x) => x.past.every((v) => v === 0))) return null;
+  const totalPast = [0, 1, 2, 3, 4, 5].map((i) => f.reduce((s, x) => s + x.past[i], 0));
+  const totalFut = [0, 1, 2, 3, 4, 5].map((i) => f.reduce((s, x) => s + x.future[i], 0));
+  const w = fcWindow(), first = w.offs[5] + 1, labels = [];
+  for (const off of w.offs) labels.push(MONTHS[monthRange(off).m].replace(".", ""));
+  for (let k = 0; k < 6; k++) labels.push(MONTHS[monthRange(first + k).m].replace(".", ""));
+  // Graphique : 6 mois passés (trait plein), 6 mois prévus (pointillés).
+  const all = totalPast.concat(totalFut, ...f.map((x) => x.future));
+  let max = Math.max(0, ...all), min = Math.min(0, ...all);
+  if (max === min) max = min + 100;
+  const W = 340, top = 12, base = 132, H = 158, L = 8, R = 8, n = 12;
+  const x = (i) => L + (i * (W - L - R)) / (n - 1);
+  const y = (v) => top + ((max - v) / (max - min)) * (base - top);
+  const svg = s("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": "Prévision du bénéfice des 6 prochains mois : " + totalFut.map((v, i) => `${labels[6 + i]} ${signed(v)}`).join(", ") });
+  svg.append(s("rect", { class: "fc-zone", x: x(5.5), y: 0, width: W - x(5.5), height: base }));
+  svg.append(s("line", { class: "axis", x1: 0, x2: W, y1: y(0), y2: y(0) }));
+  for (const fx of f) if (fx.future.some((v) => v)) svg.append(s("path", { class: "part fc-dash", d: smoothPath([[x(5), y(fx.past[5])], ...fx.future.map((v, i) => [x(6 + i), y(v)])]), stroke: fx.sec.color }));
+  svg.append(s("path", { class: "curve fc-past", d: smoothPath(totalPast.map((v, i) => [x(i), y(v)])) }));
+  svg.append(s("path", { class: "curve fc-fut", d: smoothPath([[x(5), y(totalPast[5])], ...totalFut.map((v, i) => [x(6 + i), y(v)])]) }));
+  svg.append(s("text", { class: "mlab fc-now", x: x(5.5), y: 10 }, "prévision"));
+  labels.forEach((l, i) => { if (i % 2 === 1) svg.append(s("text", { class: "mlab", x: Math.min(W - 16, Math.max(16, x(i))), y: H - 6 }, l)); });
+  const next = totalFut[0], six = totalFut.reduce((a, v) => a + v, 0);
+  const card = h("section", { class: "card forecast" },
+    h("div", { class: "card-head" }, h("h2", { text: "Prévision" }), h("span", { class: "muted small", text: "6 prochains mois" })),
+    h("p", { class: "fc-big num" }, h("span", { class: tone(next), text: arrowOf(next) + signed(next) }), h("span", { class: "muted small", text: (first === 1 ? "le mois prochain" : "ce mois-ci") + ", " + signed(six) + " sur 6 mois" + (w.scale !== 1 ? " (mois en cours extrapolé)" : "") })),
+    svg,
+    h("div", { class: "fc-list" }, f.map((fx) => h("div", { class: "fc-row" }, secDot(fx.sec),
+      h("span", { class: "main" }, h("span", { class: "name", text: fx.sec.name }), h("span", { class: "sub", text: fx.why })),
+      h("span", { class: "amt num " + tone(fx.future[0]), text: signed(fx.future[0]) })))));
+  // Objectifs : à ce rythme, quand seront-ils atteints ?
+  const goals = data.goals.filter((g) => savedOf(g) < g.target);
+  if (goals.length) {
+    const monthly = Math.max(0, Math.round((six / 6) * (data.settings.savePct / 100)));
+    card.append(h("div", { class: "fc-goals" }, goals.map((g) => {
+      const left = g.target - savedOf(g);
+      if (!monthly) return h("p", { class: "loss small", text: `▼ ${g.name} : avec la prévision actuelle, rien n'est épargné. Il faut augmenter tes revenus ou ta part d'épargne.` });
+      const months = Math.ceil(left / monthly), when = monthRange(first + months - 1);
+      const ok = isoOf(new Date(when.y, when.m, 1)) <= g.deadline;
+      return h("p", { class: (ok ? "gain" : "loss") + " small", text: `${ok ? "▲" : "▼"} ${g.name} : à ce rythme (${money(monthly)} épargnés par mois), atteint vers ${MONTHS_LONG[when.m]} ${when.y}, pour une échéance le ${longDate(g.deadline)}.` });
+    })));
+  }
+  card.append(h("p", { class: "hint", text: "Estimation, forcément imparfaite : elle prolonge ta tendance selon le type de chaque activité. Elle devient plus juste à mesure que tu saisis tes opérations." }));
+  return card;
+}
+
+// ---------- Commande vocale ----------
+// Tu parles, l'appli comprend les montants, les activités et les dates, puis te montre ce qu'elle va enregistrer.
+const norm = (t) => t.toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/[’']/g, "'");
+const COLOR_WORDS = { vert: 0, verte: 0, bleu: 1, bleue: 1, jaune: 2, orange: 2, rouge: 3, violet: 4, violette: 4, turquoise: 5, marron: 6, gris: 7, grise: 7 };
+const PREMIUM_WORDS = [["or rose", "rose"], ["dore", "gold"], ["doree", "gold"], ["gold", "gold"], ["argent", "silver"], ["silver", "silver"], ["ecaille", "ecaille"], ["saphir", "saphir"], [" or ", "gold"]];
+const WEEKDAYS = ["dimanche", "lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi"];
+function dayFromWords(t, future) {
+  const d = new Date();
+  if (/avant-hier|avant hier/.test(t)) d.setDate(d.getDate() - 2);
+  else if (/\bhier\b/.test(t)) d.setDate(d.getDate() - 1);
+  else if (/\bdemain\b/.test(t)) d.setDate(d.getDate() + 1);
+  else {
+    const wd = WEEKDAYS.findIndex((w) => new RegExp("\\b" + w + "\\b").test(t));
+    if (wd >= 0) { let diff = wd - d.getDay(); if (future) { if (diff <= 0) diff += 7; } else if (diff > 0) diff -= 7; d.setDate(d.getDate() + diff); }
+    else { const m = t.match(/dans (\d+) jours?/); if (m) d.setDate(d.getDate() + Number(m[1])); else if (future) d.setDate(d.getDate() + 7); }
+  }
+  return isoOf(d);
+}
+function parseVoice(text) {
+  const raw = String(text).trim(), t = " " + norm(raw) + " ";
+  const result = { ops: [], section: null };
+  // Création d'activité
+  const mk = t.match(/(?:cree|creer|ajoute|ouvre|nouvelle)\s+(?:une\s+)?(?:nouvelle\s+)?activite\s+(?:appelee\s+|nommee\s+|qui s'appelle\s+)?([a-z0-9][a-z0-9 \-]{0,30}?)(?=[,.;]|\s+(?:avec|je|j'|c'est|couleur|pas|sans|en|elle|qui|et)\b|\s*$)/);
+  if (mk) {
+    const rawName = raw.normalize("NFC").slice(0, 400);
+    const idx = norm(rawName).indexOf(mk[1].trim());
+    const name = (idx >= 0 ? rawName.substr(idx, mk[1].trim().length) : mk[1]).trim();
+    const kind = /achete pour (re)?vendre|achat[- ]revente|revente|stock/.test(t) ? "revente" : /depenses? perso|\bperso\b|personnel/.test(t) ? "perso" : "service";
+    let rate = 0;
+    if (/pas d'urssaf|sans urssaf|pas concerne|pas soumis/.test(t)) rate = 0;
+    else if (/vente de marchandises|12[,.]3/.test(t)) rate = 12.3;
+    else if (/urssaf/.test(t) && /service|livraison|21[,.]2/.test(t)) rate = 21.2;
+    else if (/urssaf/.test(t)) rate = kind === "revente" ? 12.3 : kind === "service" ? 21.2 : 0;
+    let premium = "", color = COLORS[data.sections.length % COLORS.length];
+    for (const [w, p] of PREMIUM_WORDS) if (new RegExp(w === " or " ? "\\b(couleur|en|style|dore?e?) or\\b" : "\\b" + w + "\\b").test(t)) { premium = p; break; }
+    if (!premium && /principale|importante|long terme|premium/.test(t)) premium = "gold";
+    for (const [w, i] of Object.entries(COLOR_WORDS)) if (new RegExp("\\b" + w + "\\b").test(t)) { color = COLORS[i]; break; }
+    if (premium) color = PREMIUM[premium].hex;
+    result.section = { name: capFirst(name), kind, rate, premium, color, pinned: /epingl/.test(t) || !!premium };
+  }
+  // Opérations : chaque montant est relié au verbe qui le précède.
+  const secs = liveSecs();
+  const named = secs.find((x) => t.includes(" " + norm(x.name) + " ") || t.includes(norm(x.name)));
+  const sellSec = secs.find((x) => x.kind === "revente" && x.premium) || secs.find((x) => x.kind === "revente");
+  const date = dayFromWords(t.replace(/(recevrai|recois|verse|virement|paye)[^.,;]*/g, ""), false);
+  const pendingTalk = /pas encore (recu|paye|verse|touche)|je (serai|vais etre) paye|recevrai|sera verse|en attente/.test(t);
+  const expected = pendingTalk ? dayFromWords((t.match(/(?:recevrai|paye|verse|virement)[^.,;]*/) || [""])[0], true) : null;
+  const objM = t.match(/(?:vend\w*|achet\w*|eue?s?|payee?s?)\s+(?:une?\s+|des\s+|la\s+|le\s+|l'|mon\s+|ma\s+|mes\s+)?([a-z\-]{3,}(?:\s+[a-z\-]{3,})?)/);
+  const object = objM && !/^(a|pour|au|chez|de|que)$/.test(objM[1].split(" ")[0]) ? objM[1].split(" ")[0] : "";
+  const re = /(\d+(?:[.,]\d{1,2})?)\s*(?:€|euros?\b|e\b)/g;
+  let m;
+  while ((m = re.exec(t))) {
+    const cents = parseAmount(m[1]);
+    if (!cents) continue;
+    const before = t.slice(Math.max(0, m.index - 70), m.index);
+    const verbs = [...before.matchAll(/(vend\w*|vente|gagne\w*|recu\w*|encaiss\w*|touche\w*|course\w*|pourboire|salaire|achet\w*|eue?s?\b|paye\w*|depens\w*|essence|carburant|plein|loyer|frais|abonnement|facture|assurance|investi\w*|stock)/g)];
+    const v = verbs.length ? verbs[verbs.length - 1][1] : "";
+    let type = "rev";
+    if (/^(achet|eue?s?$|investi|stock)/.test(v)) type = /pour (re)?vendre|stock|revente/.test(t) || (named || sellSec || {}).kind === "revente" ? "inv" : "dep";
+    else if (/^(paye|depens|essence|carburant|plein|loyer|frais|abonnement|facture|assurance)/.test(v)) type = "dep";
+    const sec = named || (type !== "dep" && /vend|vente|achet|eue?/.test(v) ? sellSec : null) || secs[0];
+    if (!sec) continue;
+    const need = type !== "rev" && /essence|carburant|plein|loyer|assurance/.test(before + " " + v);
+    const what = object ? (type === "rev" ? "Vente " : type === "inv" ? "Achat " : "") + object : /essence|carburant|plein/.test(v) ? "Carburant" : /loyer/.test(v) ? "Loyer" : "";
+    result.ops.push({ id: uid(), sectionId: sec.id, type, cents, date, label: capFirst(what), pay: "", rec: "", need,
+      pending: type === "rev" && pendingTalk, expected: type === "rev" && pendingTalk ? expected : null });
+  }
+  return result;
+}
+let recog = null;
+function voiceSheet() {
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  const box = h("textarea", { class: "voice-text", rows: "4", maxlength: "1000", placeholder: "Ex. « Aujourd'hui j'ai vendu une doudoune 60 €, je l'avais achetée 33 €. Je recevrai l'argent lundi. »", "aria-label": "Ce que tu as fait" });
+  const status = h("p", { class: "voice-status", "aria-live": "polite", text: SR ? "Touche la boule et parle." : "Touche le micro du clavier pour dicter, puis « Comprendre »." });
+  const preview = h("div", { class: "voice-preview" });
+  const mic = h("button", { type: "button", class: "voice-mic", "aria-label": "Parler", hidden: !SR }, micIcon(28));
+  const stop = () => { if (recog) { try { recog.stop(); } catch (e) {} } };
+  mic.addEventListener("click", () => {
+    if (recog) { stop(); return; }
+    try {
+      recog = new SR();
+      recog.lang = "fr-FR"; recog.interimResults = true; recog.continuous = false;
+      const startText = box.value ? box.value.trim() + " " : "";
+      recog.onresult = (e) => { let txt = ""; for (const r of e.results) txt += r[0].transcript; box.value = startText + txt; };
+      recog.onerror = (e) => { status.textContent = e.error === "not-allowed" ? "Micro refusé : autorise-le dans les réglages de Safari, ou utilise le micro du clavier." : "Je n'ai pas bien entendu. Réessaie ou utilise le micro du clavier."; };
+      recog.onend = () => { recog = null; mic.classList.remove("on"); if (box.value.trim()) understand(); else if (!status.textContent.includes("refusé")) status.textContent = "Touche la boule et parle."; };
+      recog.start(); mic.classList.add("on"); status.textContent = "Je t'écoute…";
+    } catch (e) { recog = null; status.textContent = "Le micro n'est pas disponible ici : utilise celui du clavier."; }
+  });
+  const understand = () => {
+    const r = parseVoice(box.value);
+    preview.replaceChildren();
+    const items = [];
+    if (r.section) {
+      const exists = data.sections.find((x) => norm(x.name) === norm(r.section.name));
+      if (exists) preview.append(h("p", { class: "hint", text: `L'activité « ${exists.name} » existe déjà${exists.archived ? " (archivée : relance-la depuis Activités archivées)" : ""}.` }));
+      else items.push({ kind: "section", data: r.section, text: `Créer l'activité « ${r.section.name} » : ${KINDS[r.section.kind].label.toLowerCase()}, ${r.section.rate ? "URSSAF " + pctText(r.section.rate) : "pas d'URSSAF"}${r.section.premium ? ", couleur " + PREMIUM[r.section.premium].label.toLowerCase() : ""}${r.section.pinned ? ", épinglée" : ""}` });
+    }
+    for (const o of r.ops) {
+      const sec = sectionById(o.sectionId);
+      items.push({ kind: "op", data: o, text: `${TYPE_LABEL[o.type]} de ${money(o.cents)}${o.label ? " « " + o.label + " »" : ""} dans ${sec ? sec.name : "?"}, ${niceDate(o.date)}${o.pending ? `, pas encore reçu (prévu le ${niceDate(o.expected)})` : ""}${o.need ? ", besoin obligatoire" : ""}` });
+    }
+    if (!items.length) { status.textContent = "Je n'ai trouvé ni montant ni activité à créer. Dis par exemple « vendu une veste 25 euros sur Vinted »."; return; }
+    status.textContent = "Voici ce que j'ai compris. Décoche ce qui est faux, ou touche une ligne pour la corriger.";
+    const checks = items.map((it) => {
+      const cb = h("input", { type: "checkbox", checked: true });
+      const row = h("label", { class: "vp-row" }, cb, h("span", { text: it.text }));
+      if (it.kind === "op") row.append(h("button", { type: "button", class: "link small", text: "Corriger", onclick: (e) => { e.preventDefault(); closeSheet(); opSheet(Object.assign({}, it.data)); } }));
+      preview.append(row);
+      return cb;
+    });
+    preview.append(h("div", { class: "btns" }, h("button", { type: "button", class: "btn primary", text: "Tout enregistrer", onclick: () => {
+      let n = 0;
+      items.forEach((it, i) => {
+        if (!checks[i].checked) return;
+        if (it.kind === "section") { data.sections.push({ id: uid(), notes: "", reinvest: 0, ...it.data }); n++; return; }
+        const { pending, expected, ...op } = it.data;
+        if (!sectionById(op.sectionId)) return;
+        if (pending) data.pending.push({ ...op, expected }); else data.ops.push(op);
+        n++;
+      });
+      if (!save()) { status.textContent = "Impossible d'enregistrer : stockage plein ou bloqué."; return; }
+      closeSheet(); render("fade"); toast(n ? `${n} élément${n > 1 ? "s" : ""} enregistré${n > 1 ? "s" : ""}` : "Rien d'enregistré");
+    } })));
+  };
+  openSheet(h("div", { class: "voice" },
+    h("h2", { id: "sheet-title", text: "Dis-moi ce que tu as fait" }),
+    mic, status, box,
+    h("div", { class: "btns" },
+      h("button", { type: "button", class: "btn primary", text: "Comprendre", onclick: () => { stop(); understand(); } }),
+      h("button", { type: "button", class: "btn", text: "Fermer", onclick: () => { stop(); closeSheet(); } })),
+    preview,
+    h("p", { class: "hint", text: "Tu peux aussi dire « crée une activité Vinted, j'achète pour revendre, pas d'URSSAF, couleur or, épinglée ». La dictée passe par le service vocal d'Apple ; ce que tu dis n'est enregistré que dans l'appli." })));
+  if (!SR) setTimeout(() => box.focus(), 120);
+}
+function micIcon(size) {
+  return s("svg", { viewBox: "0 0 24 24", width: String(size), height: String(size), "aria-hidden": "true" },
+    s("rect", { x: "8.5", y: "3", width: "7", height: "12", rx: "3.5", fill: "none", stroke: "currentColor", "stroke-width": "1.8" }),
+    s("path", { d: "M5.5 11.5a6.5 6.5 0 0013 0M12 18v3", fill: "none", stroke: "currentColor", "stroke-width": "1.8", "stroke-linecap": "round" }));
+}
+
 // ---------- Feuilles d'ajout et de modification ----------
 const sheet = document.getElementById("sheet");
 function openSheet(content) {
@@ -1488,7 +1788,7 @@ function formWith(err, ...kids) { return h("form", { novalidate: true, oninput: 
 function opSheet(op, presetSection) {
   const editing = !!op;
   const wasPending = editing && data.pending.includes(op);
-  const sid = op ? op.sectionId : presetSection || (data.sections[0] && data.sections[0].id);
+  const sid = op ? op.sectionId : presetSection || (liveSecs()[0] && liveSecs()[0].id);
   if (!sid) { sectionSheet(); return; }
   const err = h("p", { class: "err", role: "alert" });
   const amount = h("input", { class: "amount num", inputmode: "decimal", autocomplete: "off", placeholder: "0,00 €",
@@ -1498,7 +1798,7 @@ function opSheet(op, presetSection) {
     TYPE_KEYS.map((k) => h("label", null,
       h("input", { type: "radio", name: typeName, value: k, checked: (op ? op.type : "rev") === k }),
       h("span", { text: k === "inv" ? "Investi" : TYPE_LABEL[k] }))));
-  const select = h("select", { "aria-label": "Activité" }, data.sections.map((x) => h("option", { value: x.id, text: x.name })));
+  const select = h("select", { "aria-label": "Activité" }, liveSecs().concat(op && sectionById(op.sectionId) && sectionById(op.sectionId).archived ? [sectionById(op.sectionId)] : []).map((x) => h("option", { value: x.id, text: x.name })));
   select.value = sid;
   const date = h("input", { type: "date", value: op ? op.date : todayISO(), max: "2100-12-31", min: "2000-01-01" });
   const label = h("input", { maxlength: "80", autocomplete: "off", placeholder: "Ex. vente veste, courses du midi…", value: op ? op.label : "" });
@@ -1645,6 +1945,8 @@ function sectionSheet(sec) {
   kinds.addEventListener("change", syncKind);
   const form = formWith(err,
     h("h2", { id: "sheet-title", text: editing ? "Modifier l'activité" : "Nouvelle activité" }),
+    !editing && archivedSecs().length ? h("button", { type: "button", class: "arch-btn", onclick: archivedSheet },
+      h("span", { text: "Relancer une activité archivée" }), h("span", { class: "arch-count", text: String(archivedSecs().length) })) : null,
     h("label", { class: "field" }, h("span", { text: "Nom" }), name),
     err,
     h("div", { class: "field" }, h("span", { text: "Quel genre d'activité ?" }), kinds),
@@ -1652,7 +1954,7 @@ function sectionSheet(sec) {
     taxHint,
     h("label", { class: "check premium-check" }, prem, h("span", null, h("strong", { text: "Activité principale" }), h("span", { class: "sub-hint", text: "Pour tes activités de long terme : couleur premium (or, argent, écaille…) et suppression protégée par une double confirmation." }))),
     premWrap, normalPicker,
-    h("label", { class: "check" }, pin, h("span", { text: "Épingler sur le tableau de bord" })),
+    h("label", { class: "check" }, pin, h("span", { text: "Épingler sur le dashboard" })),
     sheetButtons(editing ? "Enregistrer" : "Créer l'activité", editing ? h("button", { class: "btn danger", type: "button", text: "Supprimer l'activité",
       onclick: () => deleteSection(sec) }) : null));
   form.addEventListener("submit", (e) => {
@@ -1797,7 +2099,12 @@ function render(dir) {
     objectifs: goalsView, urssaf: urssafView, notes: notesView, analyse: analysisView, sauvegarde: backupView };
   if (r.page !== "dash" && r.page !== "act") lastHero = 0;
   const view = r.page === "act" ? activityView(r.sec, r.tab) : views[r.page]();
-  app.replaceChildren(...view.filter(Boolean));
+  // Les boutons flottants vivent hors de la page animée : ils restent fixés en bas de l'écran.
+  const kids = view.filter(Boolean), floats = kids.filter((el) => el.classList && el.classList.contains("fab-zone"));
+  app.replaceChildren(...kids.filter((el) => !floats.includes(el)));
+  let floatBox = document.getElementById("float");
+  if (!floatBox) { floatBox = h("div", { id: "float" }); document.body.append(floatBox); }
+  floatBox.replaceChildren(...floats);
   if (!saveOk) app.prepend(h("div", { class: "banner", role: "alert", text: "Attention : l'appli n'arrive pas à enregistrer sur cet appareil. Va dans Menu, puis Sauvegarde." }));
   app.classList.toggle("is-analyse", r.page === "analyse");
   if (dir && !REDUCED) {
