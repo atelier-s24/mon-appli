@@ -5,7 +5,7 @@
 // - le texte saisi n'est jamais injecté en HTML (on crée les éléments un par un, jamais innerHTML) ;
 // - tout ce qui est chargé (stockage ou import) est revérifié champ par champ.
 
-const VERSION = "1.2";
+const VERSION = "1.3";
 const KEY = "monAppli.data";
 const MAX_IMPORT_BYTES = 5 * 1024 * 1024;
 const MAX_CENTS = 10000000000; // 100 millions d'euros
@@ -737,6 +737,19 @@ addEventListener("hashchange", () => {
 render();
 
 // Mode hors ligne (uniquement une fois l'appli en ligne, en https).
+// Quand une nouvelle version arrive, l'appli se recharge une fois toute seule pour l'afficher.
 if ("serviceWorker" in navigator && location.protocol === "https:") {
-  navigator.serviceWorker.register("sw.js", { scope: "./" }).catch(() => {});
+  const hadController = !!navigator.serviceWorker.controller;
+  let reloaded = false;
+  navigator.serviceWorker.addEventListener("controllerchange", () => {
+    if (!hadController || reloaded) return;
+    reloaded = true;
+    location.reload();
+  });
+  navigator.serviceWorker.register("sw.js", { scope: "./", updateViaCache: "none" })
+    .then((reg) => {
+      // Vérifie s'il y a une mise à jour à chaque retour dans l'appli.
+      document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") reg.update().catch(() => {}); });
+    })
+    .catch(() => {});
 }
