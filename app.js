@@ -5,7 +5,7 @@
 // - le texte saisi n'est jamais injecté en HTML (on crée les éléments un par un, jamais innerHTML) ;
 // - tout ce qui est chargé (stockage ou import) est revérifié champ par champ.
 
-const VERSION = "4.0.1";
+const VERSION = "5.0";
 const KEY = "monAppli.data";
 const MAX_IMPORT_BYTES = 5 * 1024 * 1024;
 const MAX_CENTS = 10000000000; // 100 millions d'euros
@@ -120,7 +120,7 @@ function clampNum(v, min, max, def, precision) {
 const okCents = (v) => { const c = Math.round(Number(v)); return Number.isFinite(c) && c > 0 && c <= MAX_CENTS ? c : null; };
 
 function clean(obj) {
-  const d = { v: 4, sections: [], ops: [], pending: [], recurring: [], goals: [], notes: "", lastExport: null,
+  const d = { v: 5, sections: [], ops: [], pending: [], recurring: [], goals: [], events: [], bankRules: [], bankSeen: [], notes: "", lastExport: null,
     settings: { savePct: 20, urssafFreq: "month", reinvestRevente: 30, reinvestService: 10 }, urssafPaid: [] };
   if (!obj || typeof obj !== "object") return d;
   d.notes = str(obj.notes, 20000);
@@ -132,8 +132,13 @@ function clean(obj) {
       const name = str(x.name, 40).trim();
       if (!name) continue;
       ids.add(x.id);
+      // Historique des taux URSSAF : chaque taux s'applique à partir de sa date.
+      const rates = [];
+      if (Array.isArray(x.rates)) for (const r of x.rates.slice(0, 50)) if (r && isDate(r.from)) rates.push({ from: r.from, rate: clampNum(r.rate, 0, 50, 0, 10) });
+      rates.sort((a, b) => (a.from < b.from ? -1 : 1));
+      if (!rates.length || rates[0].from > "2000-01-01") rates.unshift({ from: "2000-01-01", rate: rates.length ? 0 : clampNum(x.rate, 0, 50, 0, 10) });
       d.sections.push({ id: x.id, name, color: isColor(x.color) ? x.color : COLORS[0], notes: str(x.notes, 20000), pinned: x.pinned === true,
-        kind: Object.keys(KINDS).includes(x.kind) ? x.kind : "service", rate: clampNum(x.rate, 0, 50, 0, 10), reinvest: clampNum(x.reinvest, 0, 100, 0, 1),
+        kind: Object.keys(KINDS).includes(x.kind) ? x.kind : "service", rate: rates[rates.length - 1].rate, rates, reinvest: clampNum(x.reinvest, 0, 100, 0, 1),
         premium: Object.keys(PREMIUM).includes(x.premium) ? x.premium : "", archived: x.archived === true });
     }
   }
@@ -186,6 +191,27 @@ function clean(obj) {
         day: clampNum(r.day, 1, 31, Number(r.next.slice(8)), 1), label: str(r.label, 80).trim(), paused: r.paused === true, need: r.need === true && r.type !== "rev" });
     }
   }
+  if (Array.isArray(obj.events)) {
+    const eIds = new Set();
+    for (const e of obj.events.slice(0, 3000)) {
+      if (!e || typeof e !== "object" || !isDate(e.date)) continue;
+      const title = str(e.title, 60).trim();
+      if (!title) continue;
+      const id = okId(e.id) && !eIds.has(e.id) ? e.id : uid();
+      eIds.add(id);
+      const okT = (v) => (typeof v === "string" && /^([01]\d|2[0-3]):[0-5]\d$/.test(v) ? v : "");
+      const start = okT(e.start);
+      d.events.push({ id, title, date: e.date, start, end: start ? okT(e.end) : "", place: str(e.place, 80).trim(), note: str(e.note, 300) });
+    }
+  }
+  if (Array.isArray(obj.bankRules)) {
+    for (const r of obj.bankRules.slice(0, 500)) {
+      if (!r || typeof r !== "object" || typeof r.key !== "string" || !r.key.trim()) continue;
+      if (r.act === "ignore") d.bankRules.push({ key: str(r.key, 60), act: "ignore", sectionId: "", type: "" });
+      else if (r.act === "assign" && ids.has(r.sectionId) && TYPE_KEYS.includes(r.type)) d.bankRules.push({ key: str(r.key, 60), act: "assign", sectionId: r.sectionId, type: r.type });
+    }
+  }
+  if (Array.isArray(obj.bankSeen)) d.bankSeen = obj.bankSeen.filter((x) => typeof x === "string" && x.length <= 120).slice(-20000);
   const st = obj.settings && typeof obj.settings === "object" ? obj.settings : {};
   // Règles de réinvestissement automatiques (ajustées avec le conseiller, pas par l'utilisateur).
   d.settings = { savePct: clampNum(st.savePct, 0, 100, 20, 1), urssafFreq: st.urssafFreq === "quarter" ? "quarter" : "month",
@@ -205,7 +231,7 @@ function load() {
 }
 let saveOk = true;
 function save() {
-  try { localStorage.setItem(KEY, JSON.stringify(data)); saveOk = true; }
+  try { localStorage.setItem(KEY, JSON.stringify(data)); saveOk = true; scheduleCopy(); }
   catch (e) { saveOk = false; }
   return saveOk;
 }
@@ -252,9 +278,10 @@ const sectionById = (id) => data.sections.find((x) => x.id === id);
 const goalById = (id) => data.goals.find((x) => x.id === id);
 const between = (ops, from, to) => ops.filter((o) => o.date >= from && o.date <= to);
 const savedOf = (g) => g.contribs.reduce((a, c) => a + c.cents, 0);
-const rateOf = (id) => { const x = sectionById(id); return x ? x.rate : 0; };
-// Réserve URSSAF : taux de l'activité appliqué à ce qui est encaissé.
-const urssafOf = (ops) => Math.round(ops.reduce((a, o) => a + (o.type === "rev" ? (o.cents * rateOf(o.sectionId)) / 100 : 0), 0));
+// Taux URSSAF d'une activité : à une date donnée (historique), sinon le taux actuel.
+const rateOf = (id, iso) => { const x = sectionById(id); return x ? (iso ? rateAt(x, iso) : x.rate) : 0; };
+// Réserve URSSAF : taux en vigueur à la date de chaque revenu, appliqué à ce qui est encaissé.
+const urssafOf = (ops) => Math.round(ops.reduce((a, o) => a + (o.type === "rev" ? (o.cents * rateOf(o.sectionId, o.date)) / 100 : 0), 0));
 const payLabel = (p) => (p ? PAYS[p] : "");
 const pctText = (n) => String(n).replace(".", ",") + " %";
 
@@ -405,7 +432,6 @@ function buckets() {
   }
   return out;
 }
-const CHART_TITLE = { day: "Bénéfice par jour", week: "Bénéfice par semaine", month: "Bénéfice par mois", year: "Bénéfice par année", all: "Bénéfice par année" };
 
 // Courbe lissée qui ne dépasse jamais les points (interpolation monotone).
 function smoothPath(pts) {
@@ -429,75 +455,6 @@ function smoothPath(pts) {
   return d;
 }
 // scopeOps : opérations concernées ; parts : activités à dessiner chacune dans sa couleur (tableau de bord).
-function lineChart(scopeOps, parts) {
-  const bk = buckets();
-  const total = bk.map((b) => between(scopeOps, b.from, b.to).reduce((a, o) => a + netOf(o), 0));
-  const lines = (parts || []).map((sec) => ({ sec, values: bk.map((b) => between(scopeOps, b.from, b.to).filter((o) => o.sectionId === sec.id).reduce((a, o) => a + netOf(o), 0)) }));
-  const all = total.concat(...lines.map((l) => l.values));
-  let max = Math.max(0, ...all), min = Math.min(0, ...all);
-  if (max === min) max = min + 100;
-  const W = 340, top = 12, base = 132, H = 158, L = 8, R = 8;
-  const x = (i) => (bk.length === 1 ? W / 2 : L + (i * (W - L - R)) / (bk.length - 1));
-  const y = (v) => top + ((max - v) / (max - min)) * (base - top);
-  const zeroY = y(0);
-  const id = "c" + Math.random().toString(36).slice(2, 8);
-  const svg = s("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": CHART_TITLE[gran] + " : " + bk.map((b, i) => `${b.long} ${signed(total[i])}`).join(", ") });
-  svg.append(s("defs", null,
-    s("clipPath", { id: id + "up" }, s("rect", { x: 0, y: 0, width: W, height: Math.max(0, zeroY) })),
-    s("clipPath", { id: id + "dn" }, s("rect", { x: 0, y: zeroY, width: W, height: Math.max(0, H - zeroY) }))));
-  for (const gv of [max, (max + min) / 2, min]) if (Math.abs(y(gv) - zeroY) > 8) svg.append(s("line", { class: "grid", x1: 0, x2: W, y1: y(gv), y2: y(gv) }));
-  const guide = s("line", { class: "guide", x1: -10, x2: -10, y1: top - 6, y2: base });
-  svg.append(guide);
-  // Courbes des activités (fines, dans leur couleur)
-  for (const l of lines) {
-    svg.append(s("path", { class: "part", d: smoothPath(l.values.map((v, i) => [x(i), y(v)])), stroke: l.sec.color }));
-  }
-  // Courbe du total : verte au-dessus de zéro, rouge en dessous, avec une aire légère.
-  const pts = total.map((v, i) => [x(i), y(v)]);
-  const line = smoothPath(pts);
-  const area = line + `L${x(bk.length - 1).toFixed(1)},${zeroY.toFixed(1)}L${x(0).toFixed(1)},${zeroY.toFixed(1)}Z`;
-  for (const side of ["up", "dn"]) {
-    const g = s("g", { "clip-path": `url(#${id}${side})` });
-    g.append(s("path", { class: "area area-" + side, d: area }));
-    g.append(s("path", { class: "curve curve-" + side + " draw", d: line, pathLength: 1 }));
-    svg.append(g);
-  }
-  svg.append(s("line", { class: "axis", x1: 0, x2: W, y1: zeroY, y2: zeroY }));
-  const dot = s("circle", { class: "pt", cx: -20, cy: -20, r: 5 });
-  svg.append(dot);
-  const every = bk.length > 12 ? 2 : 1;
-  bk.forEach((b, i) => {
-    if ((bk.length - 1 - i) % every === 0) {
-      svg.append(s("text", { class: "mlab" + (b.cur ? " now" : ""), x: Math.min(W - 16, Math.max(16, x(i))), y: H - 6 }, b.short));
-    }
-  });
-  const cap = h("p", { class: "cap" });
-  const show = (i) => {
-    guide.setAttribute("x1", x(i)); guide.setAttribute("x2", x(i));
-    dot.setAttribute("cx", x(i)); dot.setAttribute("cy", y(total[i]));
-    dot.setAttribute("class", "pt " + (total[i] >= 0 ? "pt-up" : "pt-dn"));
-    cap.replaceChildren(h("strong", { class: tone(total[i]), text: `${arrowOf(total[i])}${bk[i].long} : ${signed(total[i])}` }));
-    if (lines.length > 1) {
-      cap.append(h("span", { class: "cap-parts" }, lines.filter((l) => l.values[i] !== 0).map((l) =>
-        h("span", { class: "cap-part" }, secDot(l.sec, "sw"), `${l.sec.name} ${signed(l.values[i])}`))));
-    }
-  };
-  const band = (W - L - R) / Math.max(1, bk.length - 1);
-  bk.forEach((b, i) => {
-    const hit = s("rect", { class: "bar-hit", x: x(i) - band / 2, y: 0, width: band, height: H, tabindex: 0, role: "button", "aria-label": `${b.long} : ${signed(total[i])}` });
-    hit.addEventListener("click", () => show(i));
-    hit.addEventListener("focus", () => show(i));
-    hit.addEventListener("mouseenter", () => show(i));
-    svg.append(hit);
-  });
-  const sel = bk.findIndex((b) => b.cur);
-  show(sel >= 0 ? sel : bk.length - 1);
-  const legend = lines.length ? h("div", { class: "legend" },
-    h("span", { class: "lg" }, h("span", { class: "lg-line" }), "Total"),
-    lines.map((l) => h("span", { class: "lg" }, secDot(l.sec, "sw"), l.sec.name))) : null;
-  return h("section", { class: "card chart" },
-    h("div", { class: "card-head" }, h("h2", { text: CHART_TITLE[gran] })), svg, legend, cap);
-}
 
 // ---------- Rentabilité ----------
 function progress(pct, done) {
@@ -605,9 +562,9 @@ function daysSince(iso) { return iso ? Math.floor((Date.now() - dateOf(iso).getT
 function backupBanner() {
   if (data.ops.length < 5) return null;
   const n = daysSince(data.lastExport);
-  if (n !== null && n < 14) return null;
+  if (n !== null && n < 7) return null;
   return h("div", { class: "banner", role: "status" },
-    h("span", { text: n === null ? "Tu n'as encore jamais sauvegardé tes données." : `Dernière sauvegarde il y a ${n} jours.` }),
+    h("span", { text: n === null ? "Pas encore de sauvegarde dans iCloud." : `Dernière sauvegarde dans iCloud il y a ${n} jours.` }),
     h("button", { class: "link", type: "button", text: "Sauvegarder", onclick: exportData }));
 }
 
@@ -616,18 +573,7 @@ function backupBanner() {
 // #/sauvegarde, #/a/<id>/<onglet> pour une activité (resume, jours, operations, notes).
 const ACT_TABS = [["resume", "Résumé"], ["jours", "Jour par jour"], ["operations", "Opérations"], ["notes", "Notes"]];
 const PAGES = ["activites", "operations", "recurrent", "calendrier", "objectifs", "urssaf", "notes", "analyse", "sauvegarde"];
-function currentRoute() {
-  const parts = location.hash.replace(/^#\/?/, "").split("/");
-  if (parts[0] === "a" && parts[1]) {
-    let sec = null;
-    try { sec = sectionById(decodeURIComponent(parts[1])); } catch (e) { sec = null; }
-    if (!sec) return { page: "dash" };
-    const tab = ACT_TABS.some(([k]) => k === parts[2]) ? parts[2] : "resume";
-    return { page: "act", sec, tab };
-  }
-  if (PAGES.includes(parts[0])) return { page: parts[0] };
-  return { page: "dash" };
-}
+function currentRoute() { return routeOf(location.hash); }
 const actHref = (sec, tab) => "#/a/" + encodeURIComponent(sec.id) + (tab && tab !== "resume" ? "/" + tab : "");
 let navDir = "fade";
 function go(hash, dir) { navDir = dir || "fade"; if (location.hash === hash) render(navDir); else location.hash = hash; }
@@ -641,46 +587,7 @@ function dashLink(current) {
     h("span", { class: "m-dash-title", text: "Dashboard" }),
     h("span", { class: "m-dash-sub num", text: `${capFirst(MONTHS_LONG[new Date().getMonth()])} : ${arrowOf(net)}${signed(net)}` }));
 }
-function openMenu() {
-  const r = currentRoute();
-  const link = (href, label, current, extra, cls) => h("a", { href, class: "m-item" + (cls ? " " + cls : ""),
-    "aria-current": current ? "page" : null, onclick: () => { navDir = "fade"; menu.close(); } }, extra || null, h("span", { text: label }));
-  const acts = liveSecs().map((sec) => {
-    const b = activityButton(sec, "m-item m-sub", [secDot(sec), h("span", { text: sec.name }), sec.pinned ? pinIcon() : null], "fade");
-    if (r.page === "act" && r.sec.id === sec.id) b.setAttribute("aria-current", "page");
-    return b;
-  });
-  const pend = data.pending.length;
-  const taxed = data.sections.some((x) => x.rate > 0);
-  // Sections : les chiffres, puis l'organisation, puis l'analyse, et l'URSSAF à part en bas.
-  menu.replaceChildren(h("nav", { class: "drawer", "aria-label": "Menu" },
-    h("div", { class: "drawer-head" },
-      h("span", { class: "drawer-title", text: "Mes comptes" }),
-      h("button", { type: "button", class: "round", "aria-label": "Fermer le menu", text: "✕", onclick: () => menu.close() })),
-    h("p", { class: "m-tip", text: "Appui long sur une activité pour ses options." }),
-    h("div", { class: "m-group", role: "group", "aria-label": "Mes chiffres" },
-      dashLink(r.page === "dash"),
-      link("#/activites", "Activités", r.page === "activites"),
-      acts,
-      link("#/recurrent", "Récurrent", r.page === "recurrent")),
-    h("div", { class: "m-group", role: "group", "aria-label": "Organisation" },
-      link("#/calendrier", "Calendrier", r.page === "calendrier"),
-      link("#/objectifs", "Objectifs", r.page === "objectifs"),
-      link("#/notes", "Notes", r.page === "notes")),
-    h("div", { class: "m-group m-apart", role: "group", "aria-label": "Analyse et conseil" },
-      link("#/analyse", "Analyse", r.page === "analyse", h("span", { class: "m-ico", "aria-hidden": "true", text: "✦" }), "m-analyse"),
-      h("a", { class: "m-item m-advisor", href: CONSEILLER_URL, target: "_blank", rel: "noopener noreferrer" },
-        chatIcon(), h("span", { text: "Conseiller IA" }))),
-    taxed ? h("div", { class: "m-group", role: "group", "aria-label": "Obligations" }, link("#/urssaf", "URSSAF", r.page === "urssaf", null, "m-small")) : null,
-    h("div", { class: "drawer-foot" },
-      h("div", { class: "m-foot-row" },
-        link("#/sauvegarde", "Sauvegarde et export", r.page === "sauvegarde", null, "m-small"),
-        h("button", { type: "button", class: "btn primary m-new", text: "+ Opération",
-          onclick: () => { menu.close(); opSheet(null, r.page === "act" ? r.sec.id : null); } })),
-      h("p", { class: "m-version", text: "Version " + VERSION + (pend ? `, ${pend} opération${pend > 1 ? "s" : ""} à clarifier` : "") }))));
-  if (!menu.open) menu.showModal();
-}
-menu.addEventListener("click", (e) => { if (e.target === menu) menu.close(); });
+menu.addEventListener("click", (e) => { if (e.target === menu && !menu.classList.contains("drag")) menu.close(); });
 
 function pageHeader(title, right, dotSec, cls) {
   return [
@@ -704,7 +611,7 @@ function archBtn() {
 }
 function firstActivityCard() {
   return h("div", { class: "empty" },
-    h("p", { text: "Commence par créer tes activités : Uber, Vinted, achat-revente, dépenses perso… Chacune aura son propre tableau de bord." }),
+    h("p", { text: "Commence par créer tes activités : Uber, Vinted, achat-revente, dépenses perso… Chacune aura son propre dashboard." }),
     h("button", { class: "btn primary", type: "button", text: "Créer ma première activité", onclick: () => sectionSheet() }));
 }
 
@@ -732,75 +639,15 @@ function swipeTarget(dir) {
   return j < 0 ? "#/" : j < order.length ? actHref(order[j]) : null;
 }
 function swipe(dir) { const target = swipeTarget(dir); if (target) go(target, dir === 1 ? "from-right" : "from-left"); }
-// Glisser : la page suit le doigt, puis part doucement vers l'activité suivante (ou revient en place).
-let tx = null, ty = 0, dragging = false, lastDx = 0;
 const swipePage = () => { const r = currentRoute(); return r.page === "dash" || (r.page === "act" && r.tab === "resume"); };
-document.addEventListener("touchstart", (e) => {
-  tx = null; dragging = false; lastDx = 0;
-  if (sheet.open || menu.open || e.touches.length !== 1 || !swipePage()) return;
-  if (e.target.closest("input, textarea, select, .pins, .tabs, .chips, .chart svg")) return;
-  tx = e.touches[0].clientX; ty = e.touches[0].clientY;
-}, { passive: true });
-document.addEventListener("touchmove", (e) => {
-  if (tx === null) return;
-  const dx = e.touches[0].clientX - tx, dy = e.touches[0].clientY - ty;
-  if (!dragging) {
-    if (Math.abs(dx) < 12 && Math.abs(dy) < 12) return;
-    if (Math.abs(dy) > Math.abs(dx) * 0.8) { tx = null; return; }
-    dragging = true;
-    app.classList.remove("in-left", "in-right", "in-fade", "in-from-left", "in-from-right");
-    app.style.transition = "none";
-  }
-  const has = !!swipeTarget(dx < 0 ? 1 : -1);
-  lastDx = has ? dx : dx * 0.22; // résistance quand il n'y a rien de ce côté
-  app.style.transform = `translate3d(${lastDx}px,0,0)`;
-  app.style.opacity = String(1 - Math.min(0.4, Math.abs(lastDx) / 800));
-}, { passive: true });
-function endSwipe() {
-  if (tx === null) return;
-  tx = null;
-  if (!dragging) return;
-  dragging = false;
-  const dir = lastDx < 0 ? 1 : -1, target = swipeTarget(dir), W = window.innerWidth;
-  if (REDUCED) { app.style.transform = ""; app.style.opacity = ""; if (target && Math.abs(lastDx) > W * 0.25) swipe(dir); return; }
-  if (target && Math.abs(lastDx) > Math.min(110, W * 0.28)) {
-    app.style.transition = "transform .32s cubic-bezier(.4,0,.2,1), opacity .32s ease";
-    app.style.transform = `translate3d(${dir === 1 ? -W : W}px,0,0)`;
-    app.style.opacity = "0";
-    setTimeout(() => {
-      app.style.transition = "none"; app.style.transform = ""; app.style.opacity = "";
-      go(target, dir === 1 ? "from-right" : "from-left");
-    }, 320);
-  } else {
-    app.style.transition = "transform .45s cubic-bezier(.2,.9,.25,1), opacity .45s ease";
-    app.style.transform = ""; app.style.opacity = "";
-    setTimeout(() => { app.style.transition = ""; }, 460);
-  }
-}
-document.addEventListener("touchend", endSwipe, { passive: true });
-document.addEventListener("touchcancel", endSwipe, { passive: true });
 
 // ---------- Tableau de bord ----------
 function dashView() {
   const view = [...pageHeader("Dashboard", null, null, "top-dash"), pager(null), pendingChip(null), backupBanner()];
   if (data.sections.length === 0) { view.push(firstActivityCard(), h("div", { class: "fab-zone" }, h("button", { class: "voice-ball", type: "button", "aria-label": "Parler à l'appli", onclick: voiceSheet }, micIcon(26)))); return view; }
-  view.push(periodControl(), ...heroBlock(data.ops), repartitionBlock(data.ops), lineChart(data.ops, liveSecs()));
-  const pinned = liveSecs().filter((x) => x.pinned);
-  view.push(h("h2", { class: "sec", text: "Épinglées" }));
-  if (!pinned.length) {
-    view.push(h("p", { class: "lead", text: "Appuie longuement sur une activité pour l'épingler ici, puis glisse vers la gauche pour passer de l'une à l'autre." }));
-  } else {
-    view.push(h("div", { class: "pins" }, pinned.map((sec) => {
-      const t = totals(opsOf(sec.id).filter(inPeriod));
-      const card = activityButton(sec, "pin", [
-        h("span", { class: "pin-name", text: sec.name }),
-        h("span", { class: "pin-val num " + tone(t.net), text: arrowOf(t.net) + signed(t.net) }),
-        h("span", { class: "pin-sub", text: periodText() + (sec.rate ? `, net en poche ${signed(t.net - urssafOf(opsOf(sec.id).filter(inPeriod)))}` : "") })]);
-      card.style.borderTopColor = sec.color;
-      if (sec.premium && PREMIUM[sec.premium]) { card.classList.add("premium"); card.style.setProperty("--premium", PREMIUM[sec.premium].grad); }
-      return card;
-    })));
-  }
+  // Le principal d'abord : le résultat, la courbe, puis le détail par activité et la répartition.
+  const [hero, tl] = heroBlock(data.ops);
+  view.push(periodControl(), hero, lineChart(data.ops, liveSecs()), tl, activitiesTable(data.ops), repartitionBlock(data.ops));
   view.push(forecastBlock());
   view.push(fab(null));
   return view;
@@ -882,7 +729,7 @@ function opsList(all, presetId, showSection) {
 function calendarView() {
   const view = [...pageHeader("Calendrier"), pendingChip(null),
     h("p", { class: "lead", text: "Vert : le jour t'a rapporté de l'argent. Rouge : il t'en a coûté. Point bleu : un versement est attendu." }),
-    calendarBlock(data.ops, pendingList(null))];
+    calendarBlock(data.ops, pendingList(null)), agendaBlock()];
   if (data.sections.length) view.push(fab(null));
   return view;
 }
@@ -906,13 +753,13 @@ function goalsView() {
   const out = h("strong", { class: "num", text: data.settings.savePct + " %" });
   range.addEventListener("input", () => { out.textContent = range.value + " %"; });
   range.addEventListener("change", () => { data.settings.savePct = clampNum(range.value, 0, 100, 20, 1); save(); toast("Part d'épargne : " + data.settings.savePct + " %"); });
-  const view = [...pageHeader("Objectifs"), h("p", { class: "lead", text: "Fixe un montant et une date : l'appli te dit combien mettre de côté chaque mois." }),
-    h("section", { class: "card" }, h("div", { class: "field" }, h("span", { text: "Part de ce qui te reste à mettre de côté chaque mois" }), h("div", { class: "range" }, range, out)),
-      h("p", { class: "hint", text: "Utilisée dans « Ce que tu peux garder », sur le dashboard." }))];
+  const view = [...pageHeader("Objectifs"), h("p", { class: "lead", text: "Fixe un montant et une date : l'appli calcule ce que tu dois mettre de côté sur chaque bénéfice pour chaque objectif." }),
+    goalPlanCard()];
   if (!data.goals.length) {
     view.push(h("div", { class: "empty" },
       h("p", { text: "Aucun objectif pour l'instant. Par exemple : mariage, 10 000 € d'ici juin 2028." }),
       h("button", { class: "btn primary", type: "button", text: "Créer mon premier objectif", onclick: () => goalSheet() })));
+    view.push(h("section", { class: "card" }, h("div", { class: "field" }, h("span", { text: "Épargne minimum sur ce qui te reste (même sans objectif)" }), h("div", { class: "range" }, range, out))));
     return view;
   }
   let monthly = 0;
@@ -931,13 +778,21 @@ function goalsView() {
       progress(st.pct, done),
       h("div", { class: "scale num" }, h("span", { text: st.pct + " %" }), h("span", { text: "d'ici le " + longDate(g.deadline) })),
       done || st.days < 0 ? null : h("p", { class: "g-need" }, "Mets de côté ", h("strong", { class: "num", text: money(st.perMonth) }), ` par mois pendant ${st.months} mois.`),
+      done || st.days < 0 ? null : goalPerProfit(g),
       status,
       h("div", { class: "btns" }, h("button", { class: "btn primary", type: "button", text: "+ Ajouter de l'argent", onclick: () => contribSheet(g) })));
     view.push(card);
   }
   view.push(h("p", { class: "lead num", text: `Au total, tes objectifs demandent ${money(monthly)} par mois.` }));
   view.push(h("button", { class: "add-act", type: "button", text: "Nouvel objectif", onclick: () => goalSheet() }));
+  view.push(h("section", { class: "card" }, h("div", { class: "field" }, h("span", { text: "Épargne minimum sur ce qui te reste (même sans objectif)" }), h("div", { class: "range" }, range, out)),
+    h("p", { class: "hint", text: "Si tes objectifs demandent moins, l'appli met quand même cette part de côté dans « Ce que tu peux garder »." })));
   return view;
+}
+
+function goalPerProfit(g) {
+  const parts = goalSplit(10000), x = parts.find((p) => p.g.id === g.id);
+  return x ? h("p", { class: "g-per" }, "Sur chaque bénéfice de 100 € : ", h("strong", { class: "num", text: money(x.cents) })) : null;
 }
 
 // ---------- Notes ----------
@@ -1056,15 +911,18 @@ function analysisView() {
 
 // ---------- Sauvegarde ----------
 function backupView() {
-  return [...pageHeader("Sauvegarde et export"),
+  return [...pageHeader("Réglages et sauvegarde"),
+    securityCard(),
+    bankCard(),
     h("section", { class: "card backup" },
-      h("div", { class: "card-head" }, h("h2", { text: "Sauvegarde" })),
-      h("p", { text: "Tes données restent uniquement sur cet appareil. Une sauvegarde de temps en temps te protège si tu changes de téléphone, et sert à passer tes données du téléphone au PC." }),
+      h("div", { class: "card-head" }, h("h2", { text: "Sauvegarde dans iCloud" })),
+      h("p", { text: "Tes données restent sur ce téléphone. Une sauvegarde dans iCloud te protège si tu perds ou changes de téléphone, et sert à passer tes données sur le PC. Touche « Sauvegarder », puis « Enregistrer dans Fichiers » et choisis iCloud Drive." }),
       h("p", { text: data.lastExport ? `Dernière sauvegarde : ${niceDate(data.lastExport)}.` : "Aucune sauvegarde pour l'instant." }),
       h("div", { class: "btns" },
         h("button", { class: "btn primary", type: "button", text: "Sauvegarder", onclick: exportData }),
         h("label", { class: "btn" }, "Restaurer",
           h("input", { type: "file", accept: "application/json,.json", hidden: true, onchange: importData })))),
+    copiesCard(),
     h("section", { class: "card backup" },
       h("div", { class: "card-head" }, h("h2", { text: "Export tableur" })),
       h("p", { text: "Toutes tes opérations dans un fichier à ouvrir avec Excel, Numbers ou Google Sheets : pratique pour ta déclaration ou un comptable." }),
@@ -1088,9 +946,9 @@ function activityView(sec, tab) {
       ACT_TABS.map(([k, label]) => h("a", { href: actHref(sec, k), "aria-current": k === tab ? "page" : null, text: label, onclick: () => { navDir = "fade"; } }))),
   ];
   if (tab === "resume") {
-    view.push(periodControl(), ...heroBlock(all));
+    const [hero, tl] = heroBlock(all);
+    view.push(periodControl(), hero, lineChart(all, null), tl);
     if (sec.kind !== "perso") view.push(repartitionBlock(all), verdictBlock(all));
-    view.push(lineChart(all, null));
   } else if (tab === "jours") view.push(calendarBlock(all, pendingList(sec.id)));
   else if (tab === "operations") view.push(periodControl(), ...opsList(all, sec.id, false));
   else view.push(...notesBlock(() => sec.notes, (v) => { sec.notes = v; }, null));
@@ -1190,40 +1048,47 @@ function repartitionBlock(scopeOps) {
   const needs = ops.filter((o) => o.need && o.type !== "rev").reduce((a, o) => a + o.cents, 0);
   const left = t.net - urs;
   let reinv = 0;
+  const reNames = [], ursNames = [];
   for (const sec of data.sections) {
+    const so = ops.filter((o) => o.sectionId === sec.id), su = urssafOf(so);
+    if (su > 0) ursNames.push(sec.name);
     const pct = reinvestPct(sec);
     if (!pct) continue;
-    const so = ops.filter((o) => o.sectionId === sec.id);
-    const after = totals(so).net - urssafOf(so);
-    if (after > 0) reinv += Math.round((after * pct) / 100);
+    const after = totals(so).net - su;
+    if (after > 0) { reinv += Math.round((after * pct) / 100); reNames.push(`${sec.name} ${pct} %`); }
   }
   reinv = Math.min(reinv, Math.max(0, left));
   const base = Math.max(0, left - reinv);
-  const saveAmt = Math.round((base * data.settings.savePct) / 100);
+  const minSave = Math.round((base * data.settings.savePct) / 100);
+  const split = goalSplit(base), goalSum = split.reduce((a, x) => a + x.cents, 0);
+  const saveAmt = Math.min(base, Math.max(minSave, goalSum));
   const spend = base - saveAmt;
   const line = (label, value, cls) => h("div", { class: cls || "" }, h("span", { text: label }), h("strong", { class: "num", text: value }));
   const rows = h("div", { class: "an-rows num" },
     line("Encaissé", money(t.rev)),
     needs ? line("Besoins obligatoires", "−" + money(needs)) : null,
     line(needs ? "Autres dépenses et investissements" : "Dépenses et investissements", (t.dep + t.inv - needs ? "−" : "") + money(t.dep + t.inv - needs)),
-    urs ? line("Réserve URSSAF", "−" + money(urs)) : null,
+    urs ? line(`Réserve URSSAF (${ursNames.join(", ")})`, "−" + money(urs)) : null,
     h("div", { class: "an-total" }, h("span", { text: "Reste à toi" }), h("strong", { class: "num " + tone(left), text: arrowOf(left) + signed(left) })));
   const card = h("section", { class: "card rep" }, h("div", { class: "card-head" }, h("h2", { text: "Ce que tu peux garder" })), rows);
   if (left <= 0) {
     card.append(h("p", { class: "loss small", text: `▼ Rien à répartir ${periodText()} : tes sorties${urs ? " et la réserve URSSAF" : ""} dépassent ce que tu as encaissé.` }));
     return card;
   }
-  const parts = [["reinv", "À réinvestir", reinv], ["save", `À épargner (${data.settings.savePct} %)`, saveAmt], ["spend", "Tu peux dépenser", spend]].filter((x) => x[2] > 0);
+  const saveSub = goalSum > minSave && split.length ? "pour " + split.map((x) => `${x.g.name} ${money(x.cents)}`).join(", ") : `${data.settings.savePct} % de ce qui reste`;
+  const parts = [["reinv", "À réinvestir", reinv, reNames.join(", ")], ["save", "À épargner", saveAmt, saveSub], ["spend", "Tu peux dépenser", spend, ""]].filter((x) => x[2] > 0);
   card.append(h("div", { class: "split", "aria-hidden": "true" }, parts.map(([k, , v]) => { const sp = h("span", { class: "sp-" + k }); sp.style.flexGrow = String(v); return sp; })));
-  card.append(h("div", { class: "split-legend" }, parts.map(([k, label, v]) =>
-    h("div", { class: "sl" }, h("span", { class: "sl-dot sp-" + k, "aria-hidden": "true" }), h("span", { text: label }), h("strong", { class: "num" + (k === "spend" ? " gain" : ""), text: money(v) })))));
+  card.append(h("div", { class: "split-legend" }, parts.map(([k, label, v, sub]) =>
+    h("div", { class: "sl" }, h("span", { class: "sl-dot sp-" + k, "aria-hidden": "true" }), h("span", { class: "sl-lab" }, label, sub ? h("small", { text: sub }) : null),
+      h("strong", { class: "num" + (k === "spend" ? " gain" : ""), text: money(v) })))));
+  if (goalSum >= base && base > 0) card.append(h("p", { class: "loss small", text: "▼ Tes objectifs demandent tout ce qui te reste : rien à dépenser à ce rythme. Repousse une date ou baisse un montant dans Objectifs." }));
   if (t.rev > 0) {
     const per = (v) => Math.round((Math.max(0, v) / t.rev) * 100);
     const bits = [urs ? `${per(urs)} € d'URSSAF` : "", t.dep + t.inv ? `${per(t.dep + t.inv)} € de frais` : "", reinv ? `${per(reinv)} € à réinvestir` : "",
       saveAmt ? `${per(saveAmt)} € d'épargne` : "", `${per(spend)} € pour toi`].filter(Boolean);
     card.append(h("p", { class: "per100", text: "Sur 100 € encaissés : " + bits.join(", ") + "." }));
   }
-  card.append(h("p", { class: "hint rules", text: `Règles automatiques : ${data.settings.reinvestRevente} % du bénéfice d'achat-revente et ${data.settings.reinvestService} % de celui des services sont réinvestis, puis ${data.settings.savePct} % du reste est épargné. Ton conseiller te dira quand les ajuster.` }));
+  card.append(h("p", { class: "hint rules", text: `Règles automatiques : ${data.settings.reinvestRevente} % du bénéfice d'achat-revente et ${data.settings.reinvestService} % de celui des services sont réinvestis. L'épargne suit tes objectifs (au moins ${data.settings.savePct} % de ce qui reste).` }));
   return card;
 }
 
@@ -1400,7 +1265,7 @@ function urssafPeriods(n) {
 }
 const paidFor = (key) => data.urssafPaid.filter((u) => u.period === key).reduce((a, u) => a + u.cents, 0);
 function urssafView() {
-  const taxed = data.sections.filter((x) => x.rate > 0);
+  const taxed = data.sections.filter(everTaxed);
   const view = [...pageHeader("URSSAF"), h("p", { class: "lead", text: "Les cotisations se calculent sur ce que tu encaisses, pas sur ton bénéfice. L'appli met la bonne somme de côté à chaque revenu." })];
   if (!taxed.length) {
     view.push(h("div", { class: "empty" }, h("p", { text: "Aucune activité n'a de taux URSSAF. Si tu es micro-entrepreneur, appuie longuement sur une activité, puis Modifier, et choisis son statut." })));
@@ -1411,7 +1276,7 @@ function urssafView() {
     const rows = keys.map((k) => {
       const r = urssafRange(k);
       const ops = between(data.ops, r.from, r.to);
-      const ca = ops.filter((o) => o.type === "rev" && rateOf(o.sectionId) > 0).reduce((a, o) => a + o.cents, 0);
+      const ca = ops.filter((o) => o.type === "rev" && rateOf(o.sectionId, o.date) > 0).reduce((a, o) => a + o.cents, 0);
       const est = urssafOf(ops), paid = paidFor(k);
       if (est > paid) reserve += est - paid;
       return { k, r, ca, est, paid };
@@ -1434,7 +1299,8 @@ function urssafView() {
     }) : [h("p", { class: "lead pad", text: "Pas encore de revenu soumis à cotisations." })]));
     view.push(h("h2", { class: "sec", text: "Tes activités concernées" }));
     view.push(h("div", { class: "group" }, taxed.map((x) => h("div", { class: "row static" }, secDot(x),
-      h("span", { class: "main" }, h("span", { class: "name", text: x.name }), h("span", { class: "sub", text: KINDS[x.kind].label })),
+      h("span", { class: "main" }, h("span", { class: "name", text: x.name }), h("span", { class: "sub", text: KINDS[x.kind].label +
+        (x.rates.length > 1 ? `, ${pctText(x.rate)} depuis le ${niceDate(x.rates[x.rates.length - 1].from)}` : "") })),
       h("span", { class: "amt num", text: pctText(x.rate) })))));
   }
   view.push(h("section", { class: "card info" },
@@ -1483,7 +1349,7 @@ function exportCSV() {
     .sort((a, b) => (a.o.date < b.o.date ? -1 : a.o.date > b.o.date ? 1 : 0));
   for (const { o, st } of all) {
     const sec = sectionById(o.sectionId);
-    const urs = o.type === "rev" && st === "Reçu" ? num(Math.round((o.cents * rateOf(o.sectionId)) / 100)) : "";
+    const urs = o.type === "rev" && st === "Reçu" ? num(Math.round((o.cents * rateOf(o.sectionId, o.date)) / 100)) : "";
     rows.push([csvCell(o.date), csvCell(sec ? sec.name : ""), csvCell(TYPE_LABEL[o.type]), num(netOf(o)), csvCell(o.label), csvCell(payLabel(o.pay)), csvCell(st), csvCell(o.rec ? "Oui" : ""), csvCell(o.need ? "Oui" : ""), urs].join(";"));
   }
   const file = new File(["﻿" + rows.join("\r\n")], "mes-comptes-" + todayISO() + ".csv", { type: "text/csv" });
@@ -1649,7 +1515,7 @@ function dayFromWords(t, future) {
 }
 function parseVoice(text) {
   const raw = String(text).trim(), t = " " + norm(raw) + " ";
-  const result = { ops: [], section: null };
+  const result = { ops: [], section: null, events: [] };
   // Création d'activité
   const mk = t.match(/(?:cree|creer|ajoute|ouvre|nouvelle)\s+(?:une\s+)?(?:nouvelle\s+)?activite\s+(?:appelee\s+|nommee\s+|qui s'appelle\s+)?([a-z0-9][a-z0-9 \-]{0,30}?)(?=[,.;]|\s+(?:avec|je|j'|c'est|couleur|pas|sans|en|elle|qui|et)\b|\s*$)/);
   if (mk) {
@@ -1668,6 +1534,24 @@ function parseVoice(text) {
     for (const [w, i] of Object.entries(COLOR_WORDS)) if (new RegExp("\\b" + w + "\\b").test(t)) { color = COLORS[i]; break; }
     if (premium) color = PREMIUM[premium].hex;
     result.section = { name: capFirst(name), kind, rate, premium, color, pinned: /epingl/.test(t) || !!premium };
+  }
+  // Rendez-vous : « rendez-vous chez le comptable demain à 14h30 ».
+  const rdv = t.match(/\b(rendez-vous|rendez vous|rdv|reunion)\b/);
+  if (rdv && !mk) {
+    const after = t.slice(rdv.index + rdv[0].length);
+    const wm = after.match(/^\s*((?:avec|chez|au|a la|a l'|pour|du|de la)\s+)?([a-z'\- ]{2,40}?)(?=\s+(?:demain|apres-demain|aujourd'hui|ce|cette|lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche|dans|a|le|vers)\b|[,.;]|\s*$)/);
+    const hm = t.match(/\b(\d{1,2})\s*(?:h|heures?)\s*(\d{2})?\b|\b(\d{1,2}):(\d{2})\b/);
+    let H = null, M = 0;
+    if (hm) { H = Number(hm[1] || hm[3]); M = Number(hm[2] || hm[4] || 0); }
+    let who = "";
+    if (wm && wm[2].trim()) {
+      const abs = rdv.index + rdv[0].length + after.indexOf(wm[0]) + wm[0].indexOf(wm[2]) - 1;
+      const rawN = raw.normalize("NFC");
+      who = (wm[1] ? rawN.substr(abs - wm[1].length, wm[1].length) : "") + rawN.substr(abs, wm[2].length);
+    }
+    const date = /aujourd'hui|ce soir|cet apres-midi|ce matin/.test(t) ? todayISO() : dayFromWords(t.replace(/\d+\s*(?:h|heures?)\s*\d*/g, ""), true);
+    result.events.push({ id: uid(), title: ("Rendez-vous " + who.trim()).trim().slice(0, 60), date,
+      start: H !== null && H < 24 && M < 60 ? pad(H) + ":" + pad(M) : "", end: "", place: "", note: "" });
   }
   // Opérations : chaque montant est relié au verbe qui le précède.
   const secs = liveSecs();
@@ -1727,6 +1611,7 @@ function voiceSheet() {
       if (exists) preview.append(h("p", { class: "hint", text: `L'activité « ${exists.name} » existe déjà${exists.archived ? " (archivée : relance-la depuis Activités archivées)" : ""}.` }));
       else items.push({ kind: "section", data: r.section, text: `Créer l'activité « ${r.section.name} » : ${KINDS[r.section.kind].label.toLowerCase()}, ${r.section.rate ? "URSSAF " + pctText(r.section.rate) : "pas d'URSSAF"}${r.section.premium ? ", couleur " + PREMIUM[r.section.premium].label.toLowerCase() : ""}${r.section.pinned ? ", épinglée" : ""}` });
     }
+    for (const e of r.events) items.push({ kind: "event", data: e, text: `${e.title}, ${longDay(e.date)}${e.start ? " à " + e.start.replace(":", "h") : ""}` });
     for (const o of r.ops) {
       const sec = sectionById(o.sectionId);
       items.push({ kind: "op", data: o, text: `${TYPE_LABEL[o.type]} de ${money(o.cents)}${o.label ? " « " + o.label + " »" : ""} dans ${sec ? sec.name : "?"}, ${niceDate(o.date)}${o.pending ? `, pas encore reçu (prévu le ${niceDate(o.expected)})` : ""}${o.need ? ", besoin obligatoire" : ""}` });
@@ -1744,7 +1629,8 @@ function voiceSheet() {
       let n = 0;
       items.forEach((it, i) => {
         if (!checks[i].checked) return;
-        if (it.kind === "section") { data.sections.push({ id: uid(), notes: "", reinvest: 0, ...it.data }); n++; return; }
+        if (it.kind === "section") { data.sections.push({ id: uid(), notes: "", reinvest: 0, ...it.data, rates: [{ from: "2000-01-01", rate: it.data.rate }] }); n++; return; }
+        if (it.kind === "event") { data.events.push(it.data); n++; return; }
         const { pending, expected, ...op } = it.data;
         if (!sectionById(op.sectionId)) return;
         if (pending) data.pending.push({ ...op, expected }); else data.ops.push(op);
@@ -1768,6 +1654,988 @@ function micIcon(size) {
   return s("svg", { viewBox: "0 0 24 24", width: String(size), height: String(size), "aria-hidden": "true" },
     s("rect", { x: "8.5", y: "3", width: "7", height: "12", rx: "3.5", fill: "none", stroke: "currentColor", "stroke-width": "1.8" }),
     s("path", { d: "M5.5 11.5a6.5 6.5 0 0013 0M12 18v3", fill: "none", stroke: "currentColor", "stroke-width": "1.8", "stroke-linecap": "round" }));
+}
+
+// ---------- Taux URSSAF datés ----------
+// Un changement de taux s'applique à partir de sa date : les revenus d'avant gardent l'ancien taux.
+function rateAt(sec, iso) {
+  if (!sec) return 0;
+  let r = 0;
+  for (const x of sec.rates) if (x.from <= iso) r = x.rate;
+  return r;
+}
+const everTaxed = (sec) => sec.rates.some((r) => r.rate > 0);
+
+// ---------- Icônes ----------
+function chevIcon() {
+  return s("svg", { class: "chev-ic", viewBox: "0 0 16 16", width: "16", height: "16", "aria-hidden": "true" },
+    s("path", { d: "M4 6l4 4 4-4", fill: "none", stroke: "currentColor", "stroke-width": "1.9", "stroke-linecap": "round", "stroke-linejoin": "round" }));
+}
+function delIcon() {
+  return s("svg", { viewBox: "0 0 28 20", width: "28", height: "20", "aria-hidden": "true" },
+    s("path", { d: "M9 2h16a2 2 0 012 2v12a2 2 0 01-2 2H9l-7-8z", fill: "none", stroke: "currentColor", "stroke-width": "1.7", "stroke-linejoin": "round" }),
+    s("path", { d: "M13 7l6 6M19 7l-6 6", stroke: "currentColor", "stroke-width": "1.7", "stroke-linecap": "round" }));
+}
+function faceIcon() {
+  return s("svg", { viewBox: "0 0 28 28", width: "30", height: "30", "aria-hidden": "true" },
+    s("path", { d: "M2 9V5a3 3 0 013-3h4M19 2h4a3 3 0 013 3v4M26 19v4a3 3 0 01-3 3h-4M9 26H5a3 3 0 01-3-3v-4", fill: "none", stroke: "currentColor", "stroke-width": "2", "stroke-linecap": "round" }),
+    s("path", { d: "M9 10v2M19 10v2M14 10v6h-1.5M10 19.5c2.4 2 5.6 2 8 0", fill: "none", stroke: "currentColor", "stroke-width": "2", "stroke-linecap": "round", "stroke-linejoin": "round" }));
+}
+
+// ---------- Graphique : par jour ou par mois ----------
+let chartMode = "day";
+const CHART_MODES = [["day", "Jour"], ["month", "Mois"]];
+const CHART_NAMES = { day: "Bénéfice par jour", month: "Bénéfice par mois" };
+// Le graphique se termine à la fin de la période choisie (sans dépasser aujourd'hui).
+function chartEnd() {
+  const t = todayISO();
+  if (gran === "all") return t;
+  const e = isoOf(bounds(gran, offset).end);
+  return e > t ? t : e;
+}
+function chartBuckets() {
+  const end = dateOf(chartEnd()), out = [];
+  if (chartMode === "day") {
+    for (let i = 13; i >= 0; i--) {
+      const d = new Date(end.getFullYear(), end.getMonth(), end.getDate() - i), iso = isoOf(d);
+      out.push({ from: iso, to: iso, short: String(d.getDate()), long: capFirst(dayName(d)), cur: i === 0 });
+    }
+  } else {
+    for (let i = 11; i >= 0; i--) {
+      const a = new Date(end.getFullYear(), end.getMonth() - i, 1), b = new Date(end.getFullYear(), end.getMonth() - i + 1, 0);
+      out.push({ from: isoOf(a), to: isoOf(b), short: MONTHS[a.getMonth()].replace(".", ""), long: capFirst(MONTHS_LONG[a.getMonth()]) + " " + a.getFullYear(), cur: i === 0 });
+    }
+  }
+  return out;
+}
+// scopeOps : opérations concernées. parts : activités à dessiner chacune dans sa couleur (dashboard).
+// Sans parts (page d'une activité) : barres de ce qui entre (revenus) et de ce qui sort (dépenses, investi).
+function lineChart(scopeOps, parts, enter) {
+  const bk = chartBuckets();
+  const sums = bk.map((b) => totals(between(scopeOps, b.from, b.to)));
+  const total = sums.map((t) => t.net);
+  const flows = !parts;
+  const lines = (parts || []).map((sec) => ({ sec, values: bk.map((b) => between(scopeOps, b.from, b.to).filter((o) => o.sectionId === sec.id).reduce((a, o) => a + netOf(o), 0)) }));
+  const all = total.concat(...lines.map((l) => l.values));
+  if (flows) sums.forEach((t) => all.push(t.rev, -(t.dep + t.inv)));
+  let max = Math.max(0, ...all), min = Math.min(0, ...all);
+  if (max === min) max = min + 100;
+  const W = 340, top = 12, base = 132, H = 158, L = 8, R = 8;
+  const x = (i) => (bk.length === 1 ? W / 2 : L + (i * (W - L - R)) / (bk.length - 1));
+  const y = (v) => top + ((max - v) / (max - min)) * (base - top);
+  const zeroY = y(0), band = (W - L - R) / Math.max(1, bk.length - 1);
+  const id = "c" + Math.random().toString(36).slice(2, 8);
+  const svg = s("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": CHART_NAMES[chartMode] + " : " + bk.map((b, i) => `${b.long} ${signed(total[i])}`).join(", ") });
+  svg.append(s("defs", null,
+    s("clipPath", { id: id + "up" }, s("rect", { x: 0, y: 0, width: W, height: Math.max(0, zeroY + 2) })),
+    s("clipPath", { id: id + "dn" }, s("rect", { x: 0, y: zeroY + 2, width: W, height: Math.max(0, H - zeroY) })),
+    // Effet néon : la courbe du total brille, aucune activité ne peut avoir ce rendu.
+    s("filter", { id: id + "glow", x: "-10%", y: "-50%", width: "120%", height: "200%" },
+      s("feGaussianBlur", { in: "SourceGraphic", stdDeviation: "2.6", result: "b" }),
+      s("feMerge", null, s("feMergeNode", { in: "b" }), s("feMergeNode", { in: "SourceGraphic" })))));
+  for (const gv of [max, (max + min) / 2, min]) if (Math.abs(y(gv) - zeroY) > 8) svg.append(s("line", { class: "grid", x1: 0, x2: W, y1: y(gv), y2: y(gv) }));
+  const guide = s("line", { class: "guide", x1: -10, x2: -10, y1: top - 6, y2: base });
+  svg.append(guide);
+  if (flows) {
+    const bw = Math.max(4, Math.min(12, band * 0.46));
+    sums.forEach((t, i) => {
+      const bx = x(i) - bw / 2;
+      if (t.rev) svg.append(s("rect", { class: "fl fl-rev", x: bx, y: y(t.rev), width: bw, height: Math.max(1, zeroY - y(t.rev)), rx: 2 }));
+      if (t.dep) svg.append(s("rect", { class: "fl fl-dep", x: bx, y: zeroY, width: bw, height: Math.max(1, y(-t.dep) - zeroY), rx: 2 }));
+      if (t.inv) svg.append(s("rect", { class: "fl fl-inv", x: bx, y: y(-t.dep), width: bw, height: Math.max(1, y(-(t.dep + t.inv)) - y(-t.dep)), rx: 2 }));
+    });
+  }
+  for (const l of lines) svg.append(s("path", { class: "part", d: smoothPath(l.values.map((v, i) => [x(i), y(v)])), stroke: l.sec.color }));
+  const pts = total.map((v, i) => [x(i), y(v)]);
+  const line = smoothPath(pts);
+  const area = line + `L${x(bk.length - 1).toFixed(1)},${zeroY.toFixed(1)}L${x(0).toFixed(1)},${zeroY.toFixed(1)}Z`;
+  for (const side of ["up", "dn"]) {
+    const g = s("g", { "clip-path": `url(#${id}${side})` });
+    g.append(s("path", { class: "area area-" + side, d: area }));
+    g.append(s("path", { class: "curve curve-" + side + (enter ? "" : " draw"), d: line, pathLength: 1, filter: `url(#${id}glow)` }));
+    svg.append(g);
+  }
+  svg.append(s("line", { class: "axis", x1: 0, x2: W, y1: zeroY, y2: zeroY }));
+  const dot = s("circle", { class: "pt", cx: -20, cy: -20, r: 5 });
+  svg.append(dot);
+  const every = bk.length > 12 ? 2 : 1;
+  bk.forEach((b, i) => {
+    if ((bk.length - 1 - i) % every === 0) svg.append(s("text", { class: "mlab" + (b.cur ? " now" : ""), x: Math.min(W - 16, Math.max(16, x(i))), y: H - 6 }, b.short));
+  });
+  const cap = h("p", { class: "cap" });
+  const show = (i) => {
+    guide.setAttribute("x1", x(i)); guide.setAttribute("x2", x(i));
+    dot.setAttribute("cx", x(i)); dot.setAttribute("cy", y(total[i]));
+    dot.setAttribute("class", "pt " + (total[i] >= 0 ? "pt-up" : "pt-dn"));
+    cap.replaceChildren(h("strong", { class: tone(total[i]), text: `${arrowOf(total[i])}${bk[i].long} : ${signed(total[i])}` }));
+    if (flows) {
+      const t = sums[i];
+      cap.append(h("span", { class: "cap-parts" },
+        h("span", { class: "cap-part" }, h("span", { class: "sw fl-rev-sw" }), "Revenus " + money(t.rev)),
+        h("span", { class: "cap-part" }, h("span", { class: "sw fl-dep-sw" }), "Dépenses " + money(t.dep)),
+        h("span", { class: "cap-part" }, h("span", { class: "sw fl-inv-sw" }), "Investi " + money(t.inv))));
+    } else if (lines.length > 1) {
+      cap.append(h("span", { class: "cap-parts" }, lines.filter((l) => l.values[i] !== 0).map((l) =>
+        h("span", { class: "cap-part" }, secDot(l.sec, "sw"), `${l.sec.name} ${signed(l.values[i])}`))));
+    }
+  };
+  bk.forEach((b, i) => {
+    const hit = s("rect", { class: "bar-hit", x: x(i) - band / 2, y: 0, width: band, height: H, tabindex: 0, role: "button", "aria-label": `${b.long} : ${signed(total[i])}` });
+    hit.addEventListener("click", () => show(i));
+    hit.addEventListener("focus", () => show(i));
+    hit.addEventListener("mouseenter", () => show(i));
+    svg.append(hit);
+  });
+  const sel = bk.findIndex((b) => b.cur);
+  show(sel >= 0 ? sel : bk.length - 1);
+  const legend = flows
+    ? h("div", { class: "legend" },
+      h("span", { class: "lg" }, h("span", { class: "lg-line" }), "Bénéfice"),
+      h("span", { class: "lg" }, h("span", { class: "sw fl-rev-sw" }), "Revenus"),
+      h("span", { class: "lg" }, h("span", { class: "sw fl-dep-sw" }), "Dépenses"),
+      h("span", { class: "lg" }, h("span", { class: "sw fl-inv-sw" }), "Investi"))
+    : lines.length ? h("div", { class: "legend" },
+      h("span", { class: "lg" }, h("span", { class: "lg-line" }), "Total"),
+      lines.map((l) => h("span", { class: "lg" }, secDot(l.sec, "sw"), l.sec.name))) : null;
+  // Changer d'échelle : toucher Jour / Mois, ou glisser le graphique.
+  let card = null;
+  const setMode = (k) => {
+    if (k === chartMode) return;
+    const dir = k === "month" ? "left" : "right";
+    chartMode = k;
+    const next = lineChart(scopeOps, parts, dir);
+    card.replaceWith(next);
+  };
+  const sw = h("div", { class: "ch-switch", role: "group", "aria-label": "Échelle du graphique" },
+    CHART_MODES.map(([k, l]) => h("button", { type: "button", "aria-pressed": String(chartMode === k), "aria-label": "Graphique par " + l.toLowerCase(), text: l, onclick: () => setMode(k) })));
+  const dashes = h("div", { class: "ch-dashes", "aria-hidden": "true" }, CHART_MODES.map(([k]) => h("span", { class: chartMode === k ? "on" : "" })));
+  let sx = null, sy = 0;
+  svg.addEventListener("touchstart", (e) => { sx = e.touches[0].clientX; sy = e.touches[0].clientY; }, { passive: true });
+  svg.addEventListener("touchend", (e) => {
+    if (sx === null) return;
+    const t = e.changedTouches[0], dx = t.clientX - sx, dy = t.clientY - sy;
+    sx = null;
+    if (Math.abs(dx) > 40 && Math.abs(dx) > Math.abs(dy) * 1.3) setMode(dx < 0 ? "month" : "day");
+  }, { passive: true });
+  card = h("section", { class: "card chart" + (enter ? " ch-in-" + enter : "") },
+    h("div", { class: "card-head" }, h("h2", { text: CHART_NAMES[chartMode] }), sw), svg, dashes, legend, cap);
+  return card;
+}
+
+// ---------- Tes activités, rangées par catégorie ----------
+const KIND_GROUPS = [["service", "Activités de service"], ["revente", "Achat-revente"], ["perso", "Dépenses perso"]];
+function activitiesTable(scopeOps) {
+  const secs = liveSecs();
+  if (!secs.length) return null;
+  const ops = scopeOps.filter(inPeriod);
+  const card = h("section", { class: "card acts-table" },
+    h("div", { class: "card-head" }, h("h2", { text: "Tes activités" }), h("span", { class: "muted small", text: capFirst(periodTitle()) })));
+  const cell = (label, v, cls) => h("span", { class: "at-cell" }, h("span", { class: "at-lab", text: label }), h("span", { class: "at-val num " + (cls || ""), text: v }));
+  const out = (c) => (c ? "−" + money(c) : money(0));
+  const T = { rev: 0, dep: 0, inv: 0, urs: 0 };
+  for (const [k, title] of KIND_GROUPS) {
+    const list = secs.filter((x) => x.kind === k);
+    if (!list.length) continue;
+    card.append(h("h3", { class: "at-group", text: title }));
+    for (const sec of list) {
+      const so = ops.filter((o) => o.sectionId === sec.id), t = totals(so), urs = urssafOf(so), net = t.net - urs;
+      T.rev += t.rev; T.dep += t.dep; T.inv += t.inv; T.urs += urs;
+      const row = activityButton(sec, "at-row", [
+        h("span", { class: "at-head" }, secDot(sec), h("span", { class: "at-name", text: sec.name }), sec.pinned ? pinIcon() : null,
+          h("span", { class: "at-net num " + tone(net) }, arrowOf(net) + signed(net), h("span", { class: "at-netlab", text: " net" }))),
+        h("span", { class: "at-cells" + (k === "perso" ? " two" : "") },
+          k === "perso" ? null : cell("Revenus", money(t.rev)),
+          cell("Dépenses", out(t.dep)),
+          cell("Investi", out(t.inv)),
+          k === "perso" ? null : everTaxed(sec) ? cell("URSSAF", out(urs)) : cell("URSSAF", "Non soumis", "muted"))], "from-right");
+      if (sec.premium && PREMIUM[sec.premium]) { row.classList.add("premium"); row.style.setProperty("--premium", PREMIUM[sec.premium].grad); }
+      card.append(row);
+    }
+  }
+  const net = T.rev - T.dep - T.inv - T.urs;
+  card.append(h("div", { class: "at-row at-total" },
+    h("span", { class: "at-head" }, h("span", { class: "at-name", text: "Total" }),
+      h("span", { class: "at-net num " + tone(net) }, arrowOf(net) + signed(net), h("span", { class: "at-netlab", text: " net" }))),
+    h("span", { class: "at-cells" }, cell("Revenus", money(T.rev)), cell("Dépenses", out(T.dep)), cell("Investi", out(T.inv)), cell("URSSAF", out(T.urs)))));
+  card.append(h("p", { class: "hint", text: "Net = revenus − dépenses − investi − URSSAF. L'URSSAF ne s'applique qu'aux activités qui y sont soumises, avec le taux en vigueur à la date de chaque revenu." }));
+  return card;
+}
+
+// ---------- Objectifs : combien mettre de côté sur chaque bénéfice ----------
+// Ce qui te reste en moyenne par mois (bénéfice − URSSAF) : 3 derniers mois, sinon le mois en cours extrapolé.
+function avgMonthlyLeft() {
+  const vals = [];
+  for (let off = -3; off <= -1; off++) {
+    const r = monthRange(off), o = between(data.ops, r.from, r.to);
+    if (o.length) vals.push(totals(o).net - urssafOf(o));
+  }
+  if (vals.length) return Math.round(vals.reduce((a, v) => a + v, 0) / vals.length);
+  const r = monthRange(0), o = between(data.ops, r.from, todayISO());
+  if (!o.length) return 0;
+  const d = new Date(), dim = new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate();
+  return Math.round(((totals(o).net - urssafOf(o)) * dim) / Math.max(7, d.getDate()));
+}
+function goalPlan() {
+  const items = data.goals.map((g) => ({ g, st: goalStats(g) })).filter((x) => x.st.left > 0 && x.st.days >= 0).map((x) => ({ g: x.g, need: x.st.perMonth, share: 0 }));
+  if (!items.length) return null;
+  const avg = avgMonthlyLeft();
+  if (avg <= 0) return { avg, items, totalShare: 0, none: true };
+  items.forEach((it) => { it.share = it.need / avg; });
+  return { avg, items, totalShare: items.reduce((a, it) => a + it.share, 0) };
+}
+// Répartit un bénéfice entre les objectifs (rien sous 1 €).
+function goalSplit(profit) {
+  const plan = goalPlan();
+  if (!plan || plan.none || profit <= 0) return [];
+  const k = Math.max(1, plan.totalShare);
+  return plan.items.map((it) => ({ g: it.g, cents: Math.round((profit * it.share) / k) })).filter((x) => x.cents >= 100);
+}
+// Marge habituelle de l'activité (90 derniers jours) : estime le bénéfice d'un revenu.
+function secMargin(sec) {
+  const from = new Date(); from.setDate(from.getDate() - 90);
+  const t = totals(between(opsOf(sec.id), isoOf(from), todayISO()));
+  return t.rev > 0 ? Math.min(1, Math.max(0, t.net / t.rev)) : 1;
+}
+function goalTip(op) {
+  const sec = sectionById(op.sectionId);
+  if (!sec || op.type !== "rev") return "";
+  const profit = Math.round(op.cents * (1 - rateAt(sec, op.date) / 100) * secMargin(sec));
+  const parts = goalSplit(profit);
+  return parts.length ? "Mets de côté : " + parts.map((x) => `${x.g.name} ${money(x.cents)}`).join(", ") : "";
+}
+function goalPlanCard() {
+  const plan = goalPlan();
+  if (!plan) return null;
+  const card = h("section", { class: "card gplan" }, h("div", { class: "card-head" }, h("h2", { text: "Sur chaque bénéfice" })));
+  if (plan.none) {
+    card.append(h("p", { class: "loss small", text: "▼ Pas encore de bénéfice pour calculer la répartition. Saisis tes revenus et tes dépenses : l'appli calculera la part de chaque objectif." }));
+    return card;
+  }
+  const k = Math.max(1, plan.totalShare);
+  card.append(h("p", { class: "muted small", text: `Ce qu'il te reste en moyenne : ${money(plan.avg)} par mois, après dépenses et URSSAF. Sur chaque bénéfice de 100 €, mets de côté :` }));
+  const rows = plan.items.map((it) => ({ it, per100: Math.round((10000 * it.share) / k) })).filter((x) => x.per100 >= 100);
+  card.append(h("div", { class: "gp-rows" }, rows.map(({ it, per100 }) => h("div", { class: "gp-row" }, colorDot(it.g.color),
+    h("span", { class: "gp-name", text: it.g.name }), h("span", { class: "muted small", text: `${money(it.need)} par mois` }),
+    h("strong", { class: "num", text: money(per100) })))));
+  const pct = Math.round(plan.totalShare * 100);
+  if (plan.totalShare > 1) {
+    const miss = plan.items.reduce((a, it) => a + it.need, 0) - plan.avg;
+    card.append(h("p", { class: "loss small", text: `▼ Tes objectifs demandent ${pct} % de ce qui te reste : impossible à tenir à ce rythme. Il manque ${money(miss)} par mois. Repousse une date, baisse un montant ou augmente tes revenus.` }));
+  } else card.append(h("p", { class: "gain small", text: `▲ Tenable : tes objectifs prennent ${pct} % de ce qui te reste. Le reste est à toi.` }));
+  card.append(h("p", { class: "hint", text: "Recalculé à chaque opération : si tes revenus baissent, la part de chaque objectif augmente." }));
+  return card;
+}
+
+// ---------- Menu ----------
+let menuActsOpen = false;
+function openMenu() {
+  if (!menu.open) menuActsOpen = false; // à chaque ouverture, les activités sont repliées
+  const r = currentRoute();
+  const link = (href, label, current, extra, cls) => h("a", { href, class: "m-item" + (cls ? " " + cls : ""),
+    "aria-current": current ? "page" : null, onclick: () => { navDir = "fade"; menu.close(); } }, extra || null, h("span", { text: label }));
+  const acts = liveSecs().map((sec) => {
+    const b = activityButton(sec, "m-item m-sub", [secDot(sec), h("span", { text: sec.name }), sec.pinned ? pinIcon() : null], "fade");
+    if (r.page === "act" && r.sec.id === sec.id) b.setAttribute("aria-current", "page");
+    return b;
+  });
+  const subs = h("div", { class: "m-subs", id: "m-subs", hidden: !menuActsOpen },
+    acts, h("p", { class: "m-tip", text: "Appui long sur une activité pour ses options." }));
+  const chev = h("button", { type: "button", class: "m-chev", "aria-controls": "m-subs", "aria-expanded": String(menuActsOpen), "aria-label": "Afficher mes activités" }, chevIcon());
+  const toggle = () => {
+    menuActsOpen = !menuActsOpen;
+    subs.hidden = !menuActsOpen;
+    chev.setAttribute("aria-expanded", String(menuActsOpen));
+    if (menuActsOpen && !REDUCED) { subs.classList.remove("open-anim"); void subs.offsetWidth; subs.classList.add("open-anim"); }
+  };
+  chev.addEventListener("click", toggle);
+  const actLink = link("#/activites", "Activités", r.page === "activites");
+  longPress(actLink, toggle);
+  const pend = data.pending.length;
+  const taxed = data.sections.some(everTaxed);
+  menu.replaceChildren(h("nav", { class: "drawer", "aria-label": "Menu" },
+    h("div", { class: "drawer-head" },
+      h("span", { class: "drawer-title", text: "Mes comptes" }),
+      h("button", { type: "button", class: "round", "aria-label": "Fermer le menu", text: "✕", onclick: () => menu.close() })),
+    h("div", { class: "m-group", role: "group", "aria-label": "Mes chiffres" },
+      dashLink(r.page === "dash"),
+      h("div", { class: "m-row" }, actLink, chev),
+      subs,
+      link("#/recurrent", "Récurrent", r.page === "recurrent"),
+      taxed ? link("#/urssaf", "URSSAF", r.page === "urssaf") : null),
+    h("div", { class: "m-group", role: "group", "aria-label": "Organisation" },
+      link("#/calendrier", "Calendrier et agenda", r.page === "calendrier"),
+      link("#/objectifs", "Objectifs", r.page === "objectifs"),
+      link("#/notes", "Notes", r.page === "notes")),
+    h("div", { class: "m-group m-duo", role: "group", "aria-label": "Analyse et conseil" },
+      link("#/analyse", "Analyse", r.page === "analyse", h("span", { class: "m-ico", "aria-hidden": "true", text: "✦" }), "m-analyse"),
+      h("a", { class: "m-item m-advisor", href: CONSEILLER_URL, target: "_blank", rel: "noopener noreferrer" }, chatIcon(), h("span", { text: "Conseiller" }))),
+    h("div", { class: "drawer-foot" },
+      h("div", { class: "m-foot-row" },
+        link("#/sauvegarde", "Réglages et sauvegarde", r.page === "sauvegarde", null, "m-small"),
+        h("button", { type: "button", class: "btn primary m-new", text: "+ Opération",
+          onclick: () => { menu.close(); opSheet(null, r.page === "act" ? r.sec.id : null); } })),
+      h("p", { class: "m-version", text: "Version " + VERSION + (pend ? `, ${pend} opération${pend > 1 ? "s" : ""} à clarifier` : "") }))));
+  if (!menu.open) menu.showModal();
+}
+menu.addEventListener("close", () => { menu.classList.remove("drag"); menu.style.transform = ""; menu.style.transition = ""; });
+
+// ---------- Gestes : glisser entre les pages, tirer le menu depuis le bord gauche ----------
+// Comme sur l'iPhone : la page suivante est déjà là, collée à la page actuelle, et suit le doigt.
+// Le geste choisit un sens (horizontal ou vertical) dès les premiers millimètres : jamais les deux à la fois.
+const EDGE = 26;
+let gst = null, skipRender = false;
+function routeOf(hash) {
+  const parts = String(hash).replace(/^#\/?/, "").split("/");
+  if (parts[0] === "a" && parts[1]) {
+    let sec = null;
+    try { sec = sectionById(decodeURIComponent(parts[1])); } catch (e) { sec = null; }
+    if (!sec) return { page: "dash" };
+    const tab = ACT_TABS.some(([k]) => k === parts[2]) ? parts[2] : "resume";
+    return { page: "act", sec, tab };
+  }
+  if (PAGES.includes(parts[0])) return { page: parts[0] };
+  return { page: "dash" };
+}
+const isFloat = (el) => el && el.classList && el.classList.contains("fab-zone");
+function buildView(r) {
+  const views = { dash: dashView, activites: activitiesView, operations: operationsView, recurrent: recurringView, calendrier: calendarView,
+    objectifs: goalsView, urssaf: urssafView, notes: notesView, analyse: analysisView, sauvegarde: backupView };
+  return (r.page === "act" ? activityView(r.sec, r.tab) : views[r.page]()).filter(Boolean);
+}
+function floatBox() {
+  let f = document.getElementById("float");
+  if (!f) { f = h("div", { id: "float" }); document.body.append(f); }
+  return f;
+}
+function peekFor(g, dir) {
+  if (g.peeks[dir] !== undefined) return g.peeks[dir];
+  const target = swipeTarget(dir);
+  if (!target) return (g.peeks[dir] = null);
+  const saved = lastHero;
+  const kids = buildView(routeOf(target));
+  lastHero = saved;
+  const floats = kids.filter(isFloat);
+  const main = h("main", { class: "peek-main" }, kids.filter((k) => !isFloat(k)));
+  const box = h("div", { class: "peek", "aria-hidden": "true" }, main);
+  box.style.transform = `translate3d(${dir * g.W}px,0,0)`;
+  document.body.append(box);
+  return (g.peeks[dir] = { target, box, main, floats });
+}
+function clearPeeks(g) { for (const k of Object.keys(g.peeks || {})) { const p = g.peeks[k]; if (p) p.box.remove(); } g.peeks = {}; }
+function adoptPeek(g, p) {
+  // La page qui arrive devient la vraie page, telle quelle : pas de rechargement, pas de saut.
+  skipRender = true;
+  location.hash = p.target;
+  lastHash = location.hash;
+  app.style.transition = "none"; app.style.transform = "";
+  app.classList.remove("in-left", "in-right", "in-fade", "in-from-left", "in-from-right", "is-analyse");
+  window.scrollTo(0, 0);
+  app.replaceChildren(...Array.from(p.main.childNodes));
+  floatBox().replaceChildren(...p.floats);
+  for (const k of Object.keys(g.peeks)) { const q = g.peeks[k]; if (q) q.box.remove(); }
+  g.peeks = {};
+  requestAnimationFrame(() => { app.style.transition = ""; });
+}
+const EASE = "cubic-bezier(.25,.85,.3,1)";
+document.addEventListener("touchstart", (e) => {
+  gst = null;
+  if (e.touches.length !== 1 || sheet.open || document.getElementById("lock")) return;
+  const t = e.touches[0], base = { x: t.clientX, y: t.clientY, lx: t.clientX, lt: performance.now(), v: 0, axis: null };
+  if (menu.open) { if (e.target.closest && e.target.closest("#menu") && !e.target.closest(".m-ctx")) gst = { ...base, kind: "menu" }; return; }
+  if (t.clientX <= EDGE) { gst = { ...base, kind: "edge" }; return; }
+  if (!swipePage() || e.target.closest("input, textarea, select, .tabs, .chips, .chart svg, .ch-switch, .ag-week")) return;
+  gst = { ...base, kind: "page" };
+}, { passive: true });
+document.addEventListener("touchmove", (e) => {
+  const g = gst;
+  if (!g) return;
+  const t = e.touches[0], dx = t.clientX - g.x, dy = t.clientY - g.y, now = performance.now();
+  if (!g.axis) {
+    if (Math.abs(dx) < 7 && Math.abs(dy) < 7) return;
+    g.axis = Math.abs(dx) > Math.abs(dy) ? "x" : "y";
+    if (g.axis === "y" || (g.kind === "edge" && dx < 0) || (g.kind === "menu" && dx > 0)) { gst = null; return; }
+    startDrag(g);
+  }
+  if (e.cancelable) e.preventDefault();
+  if (now - g.lt > 0) g.v = 0.7 * ((t.clientX - g.lx) / (now - g.lt)) + 0.3 * g.v;
+  g.lx = t.clientX; g.lt = now;
+  moveDrag(g, dx);
+}, { passive: false });
+document.addEventListener("touchend", () => { const g = gst; gst = null; if (g && g.axis === "x") endDrag(g); }, { passive: true });
+document.addEventListener("touchcancel", () => { const g = gst; gst = null; if (g && g.axis === "x") { g.v = 0; g.d = 0; endDrag(g, true); } }, { passive: true });
+function startDrag(g) {
+  g.W = window.innerWidth;
+  if (g.kind === "page") {
+    app.classList.remove("in-left", "in-right", "in-fade", "in-from-left", "in-from-right");
+    app.style.transition = "none";
+    g.peeks = {};
+  } else {
+    if (g.kind === "edge") openMenu();
+    menu.classList.add("drag");
+    menu.style.transition = "none";
+    g.mw = menu.getBoundingClientRect().width || Math.min(g.W * 0.84, 320);
+  }
+}
+function moveDrag(g, dx) {
+  if (g.kind === "page") {
+    const dir = dx < 0 ? 1 : -1, p = peekFor(g, dir), other = g.peeks[-dir];
+    if (other) other.box.style.visibility = "hidden";
+    const d = p ? dx : dx * 0.22; // résistance quand il n'y a rien de ce côté
+    app.style.transform = `translate3d(${d}px,0,0)`;
+    if (p) { p.box.style.visibility = "visible"; p.box.style.transform = `translate3d(${d + dir * g.W}px,0,0)`; }
+    g.d = d; g.dir = dir;
+  } else {
+    const off = g.kind === "edge" ? Math.min(0, -g.mw + dx) : Math.min(0, dx);
+    menu.style.transform = `translate3d(${off}px,0,0)`;
+    g.off = off;
+  }
+}
+function endDrag(g, cancel) {
+  if (g.kind === "page") {
+    const p = g.peeks && g.peeks[g.dir], W = g.W;
+    const fast = Math.abs(g.v) > 0.45 && Math.sign(g.v) === -g.dir && Math.abs(g.d) > 24;
+    const commit = !cancel && p && (Math.abs(g.d) > W * 0.3 || fast);
+    const dur = REDUCED ? 0 : commit ? Math.max(180, Math.min(320, ((W - Math.abs(g.d)) / Math.max(0.8, Math.abs(g.v))) | 0)) : 280;
+    const tr = `transform ${dur}ms ${EASE}`;
+    if (commit) {
+      app.style.transition = tr; p.box.style.transition = tr;
+      app.style.transform = `translate3d(${-g.dir * W}px,0,0)`;
+      p.box.style.transform = "translate3d(0,0,0)";
+      setTimeout(() => adoptPeek(g, p), dur + 10);
+    } else {
+      app.style.transition = tr; app.style.transform = "";
+      for (const k of Object.keys(g.peeks || {})) { const q = g.peeks[k]; if (q) { q.box.style.transition = tr; q.box.style.transform = `translate3d(${Number(k) * W}px,0,0)`; } }
+      setTimeout(() => { app.style.transition = ""; clearPeeks(g); }, dur + 20);
+    }
+    return;
+  }
+  const w = g.mw, opening = g.kind === "edge";
+  const keepOpen = opening ? (!cancel && (g.off > -w * 0.6 || g.v > 0.4)) : !(g.off < -w * 0.3 || g.v < -0.4);
+  const tr = `transform ${REDUCED ? 0 : 260}ms ${EASE}`;
+  menu.style.transition = tr;
+  if (keepOpen) {
+    menu.style.transform = "translate3d(0,0,0)";
+    setTimeout(() => { menu.classList.remove("drag"); menu.style.transform = ""; menu.style.transition = ""; }, 270);
+  } else {
+    menu.style.transform = `translate3d(${-w - 8}px,0,0)`;
+    setTimeout(() => menu.close(), 260);
+  }
+}
+
+// ---------- Verrouillage : code à 4 chiffres et Face ID ----------
+// Le code est haché (PBKDF2), jamais stocké en clair. Face ID passe par le trousseau de l'iPhone (WebAuthn) :
+// l'appli ne voit jamais ton visage, elle reçoit seulement « c'est bien toi ».
+const LOCK_KEY = "monAppli.lock";
+const b64e = (u8) => btoa(String.fromCharCode(...u8));
+const b64d = (t) => Uint8Array.from(atob(t), (c) => c.charCodeAt(0));
+const rand = (n) => crypto.getRandomValues(new Uint8Array(n));
+function lockCfg() {
+  try { const x = JSON.parse(localStorage.getItem(LOCK_KEY)); if (x && typeof x.salt === "string" && typeof x.hash === "string") return x; } catch (e) {}
+  return null;
+}
+function setLockCfg(x) {
+  try { if (x) localStorage.setItem(LOCK_KEY, JSON.stringify(x)); else localStorage.removeItem(LOCK_KEY); return true; } catch (e) { return false; }
+}
+async function pinHash(pin, salt) {
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(pin), "PBKDF2", false, ["deriveBits"]);
+  const bits = await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt: b64d(salt), iterations: 210000 }, key, 256);
+  return b64e(new Uint8Array(bits));
+}
+function sameStr(a, b) { if (a.length !== b.length) return false; let r = 0; for (let i = 0; i < a.length; i++) r |= a.charCodeAt(i) ^ b.charCodeAt(i); return r === 0; }
+const weakPin = (v) => /^(\d)\1{3}$/.test(v) || "01234567890".includes(v) || "09876543210".includes(v);
+function pinPad({ title, sub, extra, onDone }) {
+  let val = "", busy = false;
+  const dots = h("div", { class: "pin-dots", "aria-hidden": "true" }, [0, 1, 2, 3].map(() => h("span")));
+  const live = h("p", { class: "pin-sub", "aria-live": "polite", text: sub });
+  const paint = () => dots.querySelectorAll("span").forEach((d, i) => d.classList.toggle("on", i < val.length));
+  const digit = async (k) => {
+    if (busy || val.length >= 4) return;
+    val += k; paint();
+    if (val.length === 4) { busy = true; const v = val; await new Promise((r) => setTimeout(r, 140)); try { await onDone(v); } finally { busy = false; } }
+  };
+  const del = () => { if (!busy) { val = val.slice(0, -1); paint(); } };
+  const keys = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "x", "0", "del"];
+  const pad = h("div", { class: "keypad" }, keys.map((k) => k === "x" ? (extra || h("span")) : k === "del"
+    ? h("button", { type: "button", class: "key key-del", "aria-label": "Effacer un chiffre", onclick: del }, delIcon())
+    : h("button", { type: "button", class: "key", text: k, onclick: () => digit(k) })));
+  return {
+    el: h("div", { class: "pinpad" }, h("h2", { class: "pin-title", text: title }), live, dots, pad),
+    reset: () => { val = ""; paint(); },
+    shake: () => { dots.classList.remove("shake"); void dots.offsetWidth; dots.classList.add("shake"); },
+    say: (t, cls) => { live.textContent = t; live.className = "pin-sub " + (cls || ""); },
+    key: (e) => { if (/^\d$/.test(e.key)) digit(e.key); else if (e.key === "Backspace") del(); },
+  };
+}
+async function faceIdAvailable() {
+  try { return !!(window.PublicKeyCredential && await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable()); } catch (e) { return false; }
+}
+async function faceIdSetup() {
+  const cred = await navigator.credentials.create({ publicKey: {
+    challenge: rand(32), rp: { name: "Mes comptes", id: location.hostname },
+    user: { id: rand(16), name: "mes-comptes", displayName: "Mes comptes" },
+    pubKeyCredParams: [{ type: "public-key", alg: -7 }, { type: "public-key", alg: -257 }],
+    authenticatorSelection: { authenticatorAttachment: "platform", userVerification: "required", residentKey: "discouraged" },
+    timeout: 60000, attestation: "none" } });
+  const c = lockCfg();
+  if (!c || !cred) throw new Error("annulé");
+  c.cred = b64e(new Uint8Array(cred.rawId));
+  setLockCfg(c);
+}
+async function faceIdCheck(c) {
+  const r = await navigator.credentials.get({ publicKey: { challenge: rand(32), rpId: location.hostname,
+    allowCredentials: [{ type: "public-key", id: b64d(c.cred), transports: ["internal"] }], userVerification: "required", timeout: 60000 } });
+  if (!r) throw new Error("annulé");
+}
+let hiddenAt = 0;
+function showLock(auto) {
+  const cfg = lockCfg();
+  if (!cfg) return false;
+  if (document.getElementById("lock")) return true;
+  closeSheet(); if (menu.open) menu.close();
+  app.replaceChildren(); floatBox().replaceChildren();
+  let box = null;
+  const fid = cfg.cred ? h("button", { type: "button", class: "key key-fid", "aria-label": "Déverrouiller avec Face ID", onclick: () => tryFace(false) }, faceIcon()) : null;
+  const pad = pinPad({ title: "Mes comptes", sub: "Entre ton code", extra: fid, onDone: check });
+  const onKey = (e) => pad.key(e);
+  document.addEventListener("keydown", onKey);
+  function done() {
+    document.removeEventListener("keydown", onKey);
+    box.classList.add("out");
+    setTimeout(() => box.remove(), 280);
+    box.removeAttribute("id");
+    document.body.classList.remove("veiled");
+    render("fade");
+  }
+  async function check(pin) {
+    const c = lockCfg();
+    if (!c) return done();
+    const now = Date.now();
+    if (c.until && now < c.until) { pad.reset(); pad.say(`Trop d'essais. Réessaie dans ${Math.ceil((c.until - now) / 1000)} secondes.`, "loss"); return; }
+    if (sameStr(await pinHash(pin, c.salt), c.hash)) { c.fails = 0; c.until = 0; setLockCfg(c); return done(); }
+    c.fails = (c.fails || 0) + 1;
+    if (c.fails >= 5) c.until = now + Math.min(15 * 60000, 30000 * 2 ** (c.fails - 5));
+    setLockCfg(c);
+    pad.shake(); pad.reset();
+    pad.say(c.fails >= 5 ? `Code incorrect. Attends ${Math.ceil((c.until - now) / 1000)} secondes.` : "Code incorrect", "loss");
+  }
+  async function tryFace(silent) {
+    try { await faceIdCheck(lockCfg()); done(); }
+    catch (e) { if (!silent) pad.say("Face ID n'a pas fonctionné. Entre ton code.", "loss"); }
+  }
+  const forgot = h("button", { type: "button", class: "link lock-forgot", text: "Code oublié ?", onclick: forgotPin });
+  box = h("div", { id: "lock", class: "lockscreen", role: "dialog", "aria-modal": "true", "aria-label": "Appli verrouillée" },
+    h("img", { class: "lock-logo", src: "logo-192.png", alt: "" }), pad.el, forgot);
+  document.body.append(box);
+  if (cfg.cred && auto) setTimeout(() => tryFace(true), 350);
+  return true;
+}
+async function forgotPin() {
+  if (!confirm("Sans ton code, la seule solution est d'effacer toutes les données de cet appareil, puis de restaurer une sauvegarde. Continuer ?")) return;
+  const w = prompt("Écris EFFACER pour tout supprimer de cet appareil.");
+  if (!w || w.trim().toUpperCase() !== "EFFACER") return;
+  try { localStorage.removeItem(KEY); localStorage.removeItem(LOCK_KEY); } catch (e) {}
+  try { await idbClear(); } catch (e) {}
+  location.reload();
+}
+// Verrouille après 1 minute en arrière-plan, et cache l'écran dans le sélecteur d'applis.
+document.addEventListener("visibilitychange", () => {
+  if (!lockCfg()) return;
+  if (document.visibilityState === "hidden") { hiddenAt = Date.now(); document.body.classList.add("veiled"); }
+  else {
+    if (hiddenAt && Date.now() - hiddenAt > 60000) showLock(true);
+    else if (!document.getElementById("lock")) document.body.classList.remove("veiled");
+  }
+});
+// Réglage : feuille avec le pavé numérique (choisir, vérifier ou changer le code).
+function padSheet(title, sub, onDone) {
+  const pad = pinPad({ title, sub, onDone: (v) => onDone(v, pad) });
+  const onKey = (e) => pad.key(e);
+  document.addEventListener("keydown", onKey);
+  sheet.addEventListener("close", () => document.removeEventListener("keydown", onKey), { once: true });
+  openSheet(h("div", { class: "pin-sheet" }, pad.el, h("div", { class: "btns sheet-close" }, h("button", { class: "btn", type: "button", text: "Annuler", onclick: closeSheet }))));
+  return pad;
+}
+function pinSetup() {
+  let first = null;
+  padSheet("Choisis ton code", "4 chiffres, faciles pour toi, difficiles à deviner", async (v, pad) => {
+    if (first === null) {
+      if (weakPin(v)) { pad.reset(); pad.say("Trop facile à deviner : choisis-en un autre.", "loss"); return; }
+      first = v; pad.reset(); pad.say("Retape le même code pour confirmer"); return;
+    }
+    if (v !== first) { first = null; pad.shake(); pad.reset(); pad.say("Les deux codes ne correspondent pas. Recommence.", "loss"); return; }
+    const salt = b64e(rand(16)), old = lockCfg();
+    if (!setLockCfg({ salt, hash: await pinHash(v, salt), fails: 0, until: 0, cred: old && old.cred ? old.cred : "" })) { pad.say("Impossible d'enregistrer le code sur cet appareil.", "loss"); return; }
+    closeSheet(); render("fade"); toast(old ? "Code changé" : "Code activé");
+  });
+}
+function pinVerify(title, then) {
+  padSheet(title, "Entre ton code actuel", async (v, pad) => {
+    const c = lockCfg();
+    if (c && sameStr(await pinHash(v, c.salt), c.hash)) { closeSheet(); then(); return; }
+    pad.shake(); pad.reset(); pad.say("Code incorrect", "loss");
+  });
+}
+function securityCard() {
+  const c = lockCfg();
+  const card = h("section", { class: "card backup" }, h("div", { class: "card-head" }, h("h2", { text: "Verrouillage" })));
+  if (!c) {
+    card.append(h("p", { text: "Protège l'appli par un code à 4 chiffres. Ensuite, tu pourras ajouter Face ID." }),
+      h("div", { class: "btns" }, h("button", { class: "btn primary", type: "button", text: "Activer un code", onclick: pinSetup })));
+  } else {
+    const faceLine = h("p", { class: "small", text: c.cred ? "▲ Face ID activé." : "Face ID : pas encore activé." });
+    const faceBtn = h("button", { class: "btn", type: "button", text: c.cred ? "Désactiver Face ID" : "Activer Face ID", onclick: async () => {
+      const cur = lockCfg();
+      if (cur.cred) { cur.cred = ""; setLockCfg(cur); render("fade"); toast("Face ID désactivé"); return; }
+      if (!(await faceIdAvailable())) { faceLine.textContent = "▼ Face ID n'est pas disponible sur cet appareil ou dans ce navigateur. Ton code reste actif."; faceLine.className = "small loss"; return; }
+      try { await faceIdSetup(); render("fade"); toast("Face ID activé"); }
+      catch (e) { faceLine.textContent = "▼ Face ID n'a pas été activé (annulé ou refusé)."; faceLine.className = "small loss"; }
+    } });
+    card.append(h("p", { text: "▲ Code activé. L'appli se verrouille à l'ouverture et après 1 minute en arrière-plan." }), faceLine,
+      h("div", { class: "btns" }, faceBtn,
+        h("button", { class: "btn", type: "button", text: "Changer le code", onclick: () => pinVerify("Changer le code", pinSetup) }),
+        h("button", { class: "btn", type: "button", text: "Verrouiller maintenant", onclick: () => showLock(false) }),
+        h("button", { class: "btn danger", type: "button", text: "Désactiver le code", onclick: () => pinVerify("Désactiver le code", () => { setLockCfg(null); render("fade"); toast("Code désactivé"); }) })));
+  }
+  card.append(h("p", { class: "hint", text: "Le code empêche quelqu'un qui a ton téléphone en main d'ouvrir tes comptes. Tes données ne sont sur aucun serveur : personne ne peut y accéder à distance. La protection de base reste le code de ton iPhone." }));
+  return card;
+}
+
+// ---------- Copies automatiques ----------
+// À chaque enregistrement, une copie part dans une deuxième mémoire de l'appareil (IndexedDB), plus une copie par jour
+// sur les 10 derniers jours. Si le stockage principal est vidé ou abîmé, l'appli se restaure toute seule.
+let idbP = null;
+function idb() {
+  if (!idbP) idbP = new Promise((res, rej) => {
+    try { const r = indexedDB.open("monAppli", 1); r.onupgradeneeded = () => r.result.createObjectStore("copies"); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); }
+    catch (e) { rej(e); }
+  });
+  return idbP;
+}
+async function idbDo(mode, fn) {
+  const db = await idb();
+  return new Promise((res, rej) => { const tx = db.transaction("copies", mode), req = fn(tx.objectStore("copies")); tx.oncomplete = () => res(req && req.result); tx.onerror = () => rej(tx.error); });
+}
+const idbGet = (k) => idbDo("readonly", (st) => st.get(k));
+const idbPut = (k, v) => idbDo("readwrite", (st) => st.put(v, k));
+const idbKeys = () => idbDo("readonly", (st) => st.getAllKeys());
+const idbDel = (k) => idbDo("readwrite", (st) => st.delete(k));
+const idbClear = () => idbDo("readwrite", (st) => st.clear());
+let copyTimer = null;
+function scheduleCopy() {
+  clearTimeout(copyTimer);
+  copyTimer = setTimeout(async () => {
+    try {
+      const json = JSON.stringify(data);
+      await idbPut("latest", json);
+      await idbPut("jour-" + todayISO(), json);
+      const days = (await idbKeys()).map(String).filter((k) => k.startsWith("jour-")).sort();
+      for (const k of days.slice(0, Math.max(0, days.length - 10))) await idbDel(k);
+    } catch (e) {}
+  }, 1200);
+}
+function copiesCard() {
+  const list = h("div", { class: "group flat" }, h("p", { class: "muted small", text: "Recherche des copies…" }));
+  const card = h("section", { class: "card backup" }, h("div", { class: "card-head" }, h("h2", { text: "Copies automatiques" })),
+    h("p", { text: "L'appli garde toute seule une copie de tes données à chaque modification, et une copie par jour sur 10 jours. Tu peux revenir à un jour précis en cas d'erreur." }),
+    list,
+    h("p", { class: "hint", text: "Ces copies restent sur ce téléphone. Si tu supprimes l'appli de l'écran d'accueil, elles partent avec : garde aussi une sauvegarde dans iCloud avec le bouton ci-dessus." }));
+  idbKeys().then(async (keys) => {
+    const days = keys.map(String).filter((k) => k.startsWith("jour-")).sort().reverse();
+    if (!days.length) { list.replaceChildren(h("p", { class: "muted small", text: "Pas encore de copie : elle se fait dès ta prochaine modification." })); return; }
+    const rows = [];
+    for (const k of days) {
+      let n = 0;
+      try { n = (JSON.parse(await idbGet(k)).ops || []).length; } catch (e) {}
+      const iso = k.slice(5);
+      rows.push(h("div", { class: "row static" }, h("span", { class: "main" }, h("span", { class: "name", text: capFirst(dayName(dateOf(iso))) }),
+        h("span", { class: "sub", text: `${n} opération${n > 1 ? "s" : ""}` })),
+        h("button", { class: "link", type: "button", text: "Revenir à ce jour", onclick: async () => {
+          if (!confirm(`Remplacer tes données actuelles par la copie du ${niceDate(iso)} ?`)) return;
+          try { data = clean(JSON.parse(await idbGet(k))); save(); go("#/", "fade"); toast("Données du " + niceDate(iso) + " restaurées"); }
+          catch (e) { alert("Cette copie est illisible."); }
+        } })));
+    }
+    list.replaceChildren(...rows);
+  }).catch(() => list.replaceChildren(h("p", { class: "muted small", text: "Copies automatiques indisponibles dans ce navigateur." })));
+  return card;
+}
+
+// ---------- Relevé bancaire : import local, rien n'est envoyé ----------
+function decodeText(buf) {
+  try { return new TextDecoder("utf-8", { fatal: true }).decode(buf); } catch (e) { return new TextDecoder("windows-1252").decode(buf); }
+}
+function parseFrNumber(t) {
+  let v = String(t == null ? "" : t).replace(/[\s\u00a0\u202f€]/g, "").replace(/^\((.*)\)$/, "-$1").replace(/^\+/, "");
+  if (!v) return null;
+  if (/^-?\d{1,3}(\.\d{3})+(,\d+)?$/.test(v)) v = v.replace(/\./g, "").replace(",", ".");
+  else if (/^-?\d{1,3}(,\d{3})+(\.\d+)?$/.test(v)) v = v.replace(/,/g, "");
+  else v = v.replace(",", ".");
+  if (!/^-?\d+(\.\d+)?$/.test(v)) return null;
+  const n = Math.round(Number(v) * 100);
+  return Number.isFinite(n) && Math.abs(n) <= MAX_CENTS ? n : null;
+}
+function parseBankDate(t) {
+  t = String(t == null ? "" : t).trim();
+  let m = t.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (m) return isDate(`${m[1]}-${m[2]}-${m[3]}`) ? `${m[1]}-${m[2]}-${m[3]}` : null;
+  m = t.match(/^(\d{1,2})[/.\-](\d{1,2})[/.\-](\d{2,4})\b/);
+  if (m) { const y = m[3].length === 2 ? "20" + m[3] : m[3], iso = `${y}-${pad(+m[2])}-${pad(+m[1])}`; return +m[2] >= 1 && +m[2] <= 12 && +m[1] >= 1 && +m[1] <= 31 ? iso : null; }
+  m = t.match(/^(\d{4})(\d{2})(\d{2})/);
+  if (m) return +m[2] >= 1 && +m[2] <= 12 ? `${m[1]}-${m[2]}-${m[3]}` : null;
+  return null;
+}
+function splitCSV(text, sep) {
+  const rows = [];
+  let row = [], cell = "", q = false;
+  for (let i = 0; i < text.length && rows.length < 6000; i++) {
+    const c = text[i];
+    if (q) { if (c === '"') { if (text[i + 1] === '"') { cell += '"'; i++; } else q = false; } else cell += c; }
+    else if (c === '"') q = true;
+    else if (c === sep) { row.push(cell); cell = ""; }
+    else if (c === "\n" || c === "\r") { if (c === "\r" && text[i + 1] === "\n") i++; row.push(cell); rows.push(row); row = []; cell = ""; }
+    else cell += c;
+  }
+  if (cell || row.length) { row.push(cell); rows.push(row); }
+  return rows.filter((r) => r.some((x) => x.trim()));
+}
+function parseCSVBank(text) {
+  const head = text.slice(0, 4000);
+  const count = (c) => head.split(c).length - 1;
+  const sep = [";", "\t", ","].sort((a, b) => count(b) - count(a))[0];
+  const rows = splitCSV(text, sep);
+  const nm = (x) => norm(String(x || "")).trim();
+  const hi = rows.findIndex((r) => r.some((c) => /date/.test(nm(c))) && r.some((c) => /montant|debit|credit|amount/.test(nm(c))));
+  if (hi < 0) return null;
+  const H = rows[hi].map(nm);
+  const find = (re, not) => H.findIndex((c) => re.test(c) && !(not && not.test(c)));
+  let iDate = find(/date/, /valeur/);
+  if (iDate < 0) iDate = find(/date/);
+  const iLab = find(/libelle|description|intitule|detail|label|operation|nature|tiers|beneficiaire|motif/, /date|montant|debit|credit/);
+  const iAmt = find(/montant|amount/, /debit|credit/);
+  const iDeb = find(/debit/), iCred = find(/credit/);
+  if (iAmt < 0 && iDeb < 0 && iCred < 0) return null;
+  const out = [];
+  for (const r of rows.slice(hi + 1)) {
+    const date = parseBankDate(r[iDate]);
+    if (!date) continue;
+    let cents = iAmt >= 0 ? parseFrNumber(r[iAmt]) : null;
+    if (!cents) {
+      const d = iDeb >= 0 ? parseFrNumber(r[iDeb]) : null, c = iCred >= 0 ? parseFrNumber(r[iCred]) : null;
+      cents = d ? -Math.abs(d) : c ? Math.abs(c) : null;
+    }
+    if (!cents) continue;
+    const label = String(iLab >= 0 ? r[iLab] : r.filter((x, j) => ![iDate, iAmt, iDeb, iCred].includes(j)).join(" ")).replace(/\s+/g, " ").trim().slice(0, 80);
+    out.push({ date, cents, label });
+  }
+  return out;
+}
+function parseOFX(text) {
+  const out = [];
+  for (const b of text.split(/<STMTTRN>/i).slice(1, 6001)) {
+    const tag = (n) => { const m = b.match(new RegExp("<" + n + ">([^<\\r\\n]*)", "i")); return m ? m[1].trim() : ""; };
+    const date = parseBankDate(tag("DTPOSTED")), cents = parseFrNumber(tag("TRNAMT"));
+    const label = [tag("NAME"), tag("MEMO")].filter(Boolean).join(" ").replace(/\s+/g, " ").trim().slice(0, 80);
+    if (date && cents) out.push({ date, cents, label });
+  }
+  return out;
+}
+const bankKey = (label) => norm(label).replace(/\d+/g, " ").replace(/[^a-z ]/g, " ")
+  .replace(/\b(cb|carte|prlv|prelevement|sepa|vir|virement|inst|instantane|recu|emis|paiement|achat|par|de|du|le|la|les|des|en|fact|facture|x|ref|dont|frais)\b/g, " ")
+  .replace(/\s+/g, " ").trim().split(" ").slice(0, 3).join(" ");
+const lineHash = (t) => t.date + "|" + t.cents + "|" + norm(t.label).replace(/[^a-z0-9]/g, "").slice(0, 40);
+function bankGuess(t) {
+  const key = bankKey(t.label), live = liveSecs();
+  const rule = key ? data.bankRules.find((r) => r.key === key) : null;
+  const sec0 = (k) => live.find((x) => x.kind === k);
+  if (rule && rule.act === "ignore") return { include: false, ignore: true, sectionId: (sec0("perso") || live[0]).id, type: t.cents < 0 ? "dep" : "rev", key };
+  if (rule && sectionById(rule.sectionId) && !sectionById(rule.sectionId).archived) return { include: true, sectionId: rule.sectionId, type: rule.type, key, fromRule: true };
+  const lab = norm(t.label);
+  const named = live.find((x) => norm(x.name).length > 2 && lab.includes(norm(x.name)));
+  if (named) return { include: true, sectionId: named.id, type: t.cents < 0 ? (named.kind === "revente" ? "inv" : "dep") : "rev", key };
+  if (t.cents < 0) return { include: true, sectionId: (sec0("perso") || live[0]).id, type: "dep", key };
+  return { include: false, sectionId: (live.find((x) => x.kind !== "perso") || live[0]).id, type: "rev", key, unsure: true };
+}
+async function bankImport(ev) {
+  const f = ev.target.files[0];
+  ev.target.value = "";
+  if (!f) return;
+  if (!liveSecs().length) { alert("Crée d'abord tes activités (au moins « Dépenses perso ») pour ranger les opérations du relevé."); return; }
+  if (f.size > MAX_IMPORT_BYTES) { alert("Ce fichier est trop gros pour un relevé."); return; }
+  const text = decodeText(await f.arrayBuffer());
+  const list = /<OFX>|<STMTTRN>/i.test(text) ? parseOFX(text) : parseCSVBank(text);
+  if (!list || !list.length) { alert("Je n'ai pas reconnu ce fichier. Télécharge ton relevé au format CSV (tableur) ou OFX depuis l'espace client de ta banque."); return; }
+  bankSheet(list);
+}
+function bankSheet(list) {
+  const seen = new Set(data.bankSeen);
+  const fresh = list.filter((t) => !seen.has(lineHash(t))).sort((a, b) => (a.date < b.date ? 1 : -1));
+  const already = list.length - fresh.length;
+  if (!fresh.length) { toast("Toutes ces opérations sont déjà importées"); return; }
+  const live = liveSecs();
+  const rows = fresh.map((t) => {
+    const g = bankGuess(t);
+    const cb = h("input", { type: "checkbox", checked: g.include, "aria-label": "Importer " + t.label });
+    const sel = h("select", { class: "bk-sel", "aria-label": "Activité" }, live.map((x) => h("option", { value: x.id, text: x.name })));
+    sel.value = g.sectionId;
+    const typ = h("select", { class: "bk-sel", "aria-label": "Type" }, TYPE_KEYS.map((k) => h("option", { value: k, text: k === "inv" ? "Investi" : TYPE_LABEL[k] })));
+    typ.value = g.type;
+    const ign = h("button", { type: "button", class: "link bk-ign", "aria-pressed": String(!!g.ignore), text: g.ignore ? "Toujours ignoré" : "Toujours ignorer" });
+    const row = h("div", { class: "bk-row" + (g.ignore ? " ignored" : "") + (g.unsure ? " unsure" : "") },
+      h("label", { class: "bk-top" }, cb,
+        h("span", { class: "bk-main" }, h("span", { class: "bk-lab", text: t.label || "Sans libellé" }), h("span", { class: "bk-date", text: niceDate(t.date) + (g.unsure ? ", à trier" : "") })),
+        h("span", { class: "bk-amt num " + tone(t.cents), text: signed(t.cents) })),
+      h("div", { class: "bk-opts" }, sel, typ, ign));
+    ign.addEventListener("click", () => {
+      const on = ign.getAttribute("aria-pressed") !== "true";
+      ign.setAttribute("aria-pressed", String(on)); ign.textContent = on ? "Toujours ignoré" : "Toujours ignorer";
+      row.classList.toggle("ignored", on); cb.checked = !on; count();
+    });
+    cb.addEventListener("change", count);
+    return { t, g, cb, sel, typ, ign };
+  });
+  const btn = h("button", { class: "btn primary", type: "button" });
+  function count() { const n = rows.filter((r) => r.cb.checked).length; btn.textContent = n ? `Ajouter ${n} opération${n > 1 ? "s" : ""}` : "Ne rien ajouter"; }
+  btn.addEventListener("click", () => {
+    let n = 0;
+    const setRule = (key, rule) => { if (!key) return; data.bankRules = data.bankRules.filter((r) => r.key !== key); if (rule) data.bankRules.push({ key, ...rule }); };
+    for (const r of rows) {
+      const ignored = r.ign.getAttribute("aria-pressed") === "true";
+      if (ignored !== !!r.g.ignore) setRule(r.g.key, ignored ? { act: "ignore", sectionId: "", type: "" } : null);
+      if (!ignored && r.cb.checked && sectionById(r.sel.value)) {
+        const type = TYPE_KEYS.includes(r.typ.value) ? r.typ.value : "dep";
+        if (r.sel.value !== r.g.sectionId || type !== r.g.type) setRule(r.g.key, { act: "assign", sectionId: r.sel.value, type });
+        const lab = norm(r.t.label);
+        data.ops.push({ id: uid(), sectionId: r.sel.value, type, cents: Math.abs(r.t.cents), date: r.t.date, label: r.t.label.slice(0, 80),
+          pay: /\bvir/.test(lab) ? "virement" : /\bcb\b|carte/.test(lab) ? "carte" : "", rec: "", need: false });
+        n++;
+      }
+      data.bankSeen.push(lineHash(r.t));
+    }
+    data.bankSeen = data.bankSeen.slice(-20000);
+    data.bankRules = data.bankRules.slice(-500);
+    if (!save()) { alert("Impossible d'enregistrer : stockage plein ou bloqué."); return; }
+    closeSheet(); render("fade"); toast(n ? `${n} opération${n > 1 ? "s" : ""} importée${n > 1 ? "s" : ""}` : "Rien d'importé");
+  });
+  count();
+  openSheet(h("div", { class: "bank" },
+    h("h2", { id: "sheet-title", text: "Relevé bancaire" }),
+    h("p", { class: "hint", text: `${fresh.length} opération${fresh.length > 1 ? "s" : ""} nouvelle${fresh.length > 1 ? "s" : ""}${already ? `, ${already} déjà importée${already > 1 ? "s" : ""} (masquées)` : ""}. Décoche ce qui ne te concerne pas. « Toujours ignorer » écarte ce libellé aux prochains imports (un virement familial, par exemple). Si tu changes l'activité d'une ligne, l'appli s'en souviendra.` }),
+    h("div", { class: "bk-list" }, rows.map((r) => r.cb.closest(".bk-row"))),
+    h("div", { class: "btns bk-foot" }, btn, h("button", { class: "btn", type: "button", text: "Annuler", onclick: closeSheet }))));
+}
+function bankCard() {
+  const rules = data.bankRules;
+  const card = h("section", { class: "card backup" }, h("div", { class: "card-head" }, h("h2", { text: "Relevé bancaire" })),
+    h("p", { text: "Télécharge ton relevé depuis l'espace client de ta banque (format CSV ou OFX), puis importe-le ici. L'appli range chaque dépense dans la bonne activité et retient tes choix. Le fichier est lu sur ton téléphone, rien n'est envoyé." }),
+    h("div", { class: "btns" }, h("label", { class: "btn primary" }, "Importer un relevé",
+      h("input", { type: "file", accept: ".csv,.ofx,.qfx,.txt,text/csv,text/plain", hidden: true, onchange: bankImport }))));
+  if (rules.length) {
+    card.append(h("h3", { class: "sheet-sub", text: "Ce que l'appli a retenu" }),
+      h("div", { class: "group flat" }, rules.slice().reverse().slice(0, 40).map((r) => {
+        const sec = sectionById(r.sectionId);
+        return h("div", { class: "row static" }, h("span", { class: "main" }, h("span", { class: "name", text: r.key }),
+          h("span", { class: "sub", text: r.act === "ignore" ? "Toujours ignoré" : `Rangé dans ${sec ? sec.name : "?"} (${TYPE_LABEL[r.type] || ""})` })),
+          h("button", { class: "link danger-link", type: "button", text: "Oublier", onclick: () => { data.bankRules = data.bankRules.filter((x) => x !== r); save(); render("fade"); } }));
+      })));
+  }
+  return card;
+}
+
+// ---------- Agenda ----------
+let agendaDay = null;
+function longDay(iso) { const d = dateOf(iso); return `${DAYS[d.getDay()]} ${d.getDate()} ${MONTHS_LONG[d.getMonth()]}`; }
+const evSort = (a, b) => (a.date + (a.start || "99") < b.date + (b.start || "99") ? -1 : 1);
+function agendaBlock() {
+  const today = todayISO(), sel = agendaDay || today;
+  const d0 = dateOf(sel), monday = new Date(d0.getFullYear(), d0.getMonth(), d0.getDate() - ((d0.getDay() + 6) % 7));
+  const evOn = (iso) => data.events.filter((e) => e.date === iso).sort(evSort);
+  let card = null;
+  const refresh = () => { const n = agendaBlock(); card.replaceWith(n); };
+  const strip = h("div", { class: "ag-week", role: "group", "aria-label": "Jours de la semaine" }, [0, 1, 2, 3, 4, 5, 6].map((i) => {
+    const d = new Date(monday.getFullYear(), monday.getMonth(), monday.getDate() + i), iso = isoOf(d), n = evOn(iso).length;
+    return h("button", { type: "button", class: "ag-day" + (iso === sel ? " on" : "") + (iso === today ? " today" : ""), "aria-pressed": String(iso === sel),
+      "aria-label": longDay(iso) + (n ? `, ${n} rendez-vous` : ""), onclick: () => { agendaDay = iso; refresh(); } },
+      h("span", { class: "ag-dow", text: DAYS[d.getDay()].slice(0, 3) }), h("span", { class: "ag-n", text: String(d.getDate()) }), h("span", { class: "ag-dot" + (n ? " has" : "") }));
+  }));
+  const shift = (k) => { const d = dateOf(sel); d.setDate(d.getDate() + 7 * k); agendaDay = isoOf(d); refresh(); };
+  const list = evOn(sel);
+  const evRow = (e, withDate) => h("button", { type: "button", class: "ag-ev", onclick: () => eventSheet(e) },
+    h("span", { class: "ag-time num" }, h("strong", { text: withDate ? niceDate(e.date) : e.start || "Journée" }), h("span", { text: withDate ? e.start || "" : e.end ? "→ " + e.end : "" })),
+    h("span", { class: "ag-body" }, h("span", { class: "ag-title", text: e.title }), e.place ? h("span", { class: "ag-place", text: e.place }) : null));
+  const next = data.events.filter((e) => e.date > sel).sort(evSort).slice(0, 3);
+  card = h("section", { class: "card agenda" },
+    h("div", { class: "card-head" }, h("h2", { text: "Agenda" }),
+      h("div", { class: "cal-nav" },
+        sel !== today ? h("button", { type: "button", class: "link small", text: "Aujourd'hui", onclick: () => { agendaDay = null; refresh(); } }) : null,
+        h("button", { type: "button", class: "round", "aria-label": "Semaine précédente", text: "‹", onclick: () => shift(-1) }),
+        h("button", { type: "button", class: "round", "aria-label": "Semaine suivante", text: "›", onclick: () => shift(1) }))),
+    strip,
+    h("p", { class: "ag-date", text: capFirst(longDay(sel)) }),
+    h("div", { class: "ag-list" }, list.length ? list.map((e) => evRow(e, false)) : [h("p", { class: "ag-empty", text: "Rien de prévu ce jour-là." })]),
+    h("button", { type: "button", class: "btn primary ag-add", text: "+ Rendez-vous", onclick: () => eventSheet(null, sel) }),
+    next.length ? h("h3", { class: "ag-sub", text: "Ensuite" }) : null,
+    next.length ? h("div", { class: "ag-list" }, next.map((e) => evRow(e, true))) : null);
+  let sx = null;
+  strip.addEventListener("touchstart", (e) => { sx = e.touches[0].clientX; }, { passive: true });
+  strip.addEventListener("touchend", (e) => { if (sx === null) return; const dx = e.changedTouches[0].clientX - sx; sx = null; if (Math.abs(dx) > 50) shift(dx < 0 ? 1 : -1); }, { passive: true });
+  return card;
+}
+function icsText(e) {
+  const esc = (t) => String(t || "").replace(/\\/g, "\\\\").replace(/;/g, "\\;").replace(/,/g, "\\,").replace(/\r?\n/g, "\\n");
+  const d = e.date.replace(/-/g, ""), stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d+/, "");
+  const lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Mes comptes//FR", "BEGIN:VEVENT", `UID:${e.id}@mes-comptes`, `DTSTAMP:${stamp}`];
+  if (e.start) {
+    lines.push(`DTSTART:${d}T${e.start.replace(":", "")}00`);
+    const end = e.end || pad(Math.min(23, Number(e.start.slice(0, 2)) + 1)) + e.start.slice(2);
+    lines.push(`DTEND:${d}T${end.replace(":", "")}00`);
+  } else {
+    const n = dateOf(e.date); n.setDate(n.getDate() + 1);
+    lines.push(`DTSTART;VALUE=DATE:${d}`, `DTEND;VALUE=DATE:${isoOf(n).replace(/-/g, "")}`);
+  }
+  lines.push(`SUMMARY:${esc(e.title)}`);
+  if (e.place) lines.push(`LOCATION:${esc(e.place)}`);
+  if (e.note) lines.push(`DESCRIPTION:${esc(e.note)}`);
+  if (e.start) lines.push("BEGIN:VALARM", "TRIGGER:-PT30M", "ACTION:DISPLAY", `DESCRIPTION:${esc(e.title)}`, "END:VALARM");
+  lines.push("END:VEVENT", "END:VCALENDAR");
+  return lines.join("\r\n");
+}
+const isTime = (v) => typeof v === "string" && /^([01]\d|2[0-3]):[0-5]\d$/.test(v);
+function eventSheet(e, presetDate) {
+  const editing = !!e;
+  const err = h("p", { class: "err", role: "alert" });
+  const title = h("input", { maxlength: "60", autocomplete: "off", placeholder: "Ex. Comptable, livraison, rendez-vous banque", value: e ? e.title : "" });
+  const date = h("input", { type: "date", value: e ? e.date : presetDate || todayISO(), min: "2000-01-01", max: "2100-12-31" });
+  const start = h("input", { type: "time", value: e ? e.start : "" });
+  const end = h("input", { type: "time", value: e ? e.end : "" });
+  const place = h("input", { maxlength: "80", autocomplete: "off", placeholder: "Facultatif", value: e ? e.place : "" });
+  const note = h("textarea", { class: "ev-note", maxlength: "300", rows: "2", placeholder: "Facultatif", value: e ? e.note : "" });
+  const form = formWith(err,
+    h("h2", { id: "sheet-title", text: editing ? "Modifier le rendez-vous" : "Nouveau rendez-vous" }),
+    h("label", { class: "field" }, h("span", { text: "Quoi" }), title), err,
+    h("label", { class: "field" }, h("span", { text: "Jour" }), date),
+    h("div", { class: "ev-times" }, h("label", { class: "field" }, h("span", { text: "Début" }), start), h("label", { class: "field" }, h("span", { text: "Fin" }), end)),
+    h("label", { class: "field" }, h("span", { text: "Lieu" }), place),
+    h("label", { class: "field" }, h("span", { text: "Note" }), note),
+    sheetButtons("Enregistrer", editing ? h("button", { class: "btn danger", type: "button", text: "Supprimer", onclick: () => {
+      if (!confirm("Supprimer ce rendez-vous ?")) return;
+      data.events = data.events.filter((x) => x !== e); save(); closeSheet(); render("fade"); toast("Rendez-vous supprimé");
+    } }) : null),
+    editing ? h("button", { type: "button", class: "link", text: "Ajouter au calendrier de l'iPhone (avec rappel)", onclick: () => shareFile(new File([icsText(e)], "rendez-vous.ics", { type: "text/calendar" })) }) : null);
+  form.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    const t = title.value.trim().slice(0, 60);
+    if (!t) { err.textContent = "Écris de quoi il s'agit."; title.focus(); return; }
+    if (!isDate(date.value)) { err.textContent = "Choisis un jour."; return; }
+    const s0 = isTime(start.value) ? start.value : "", e0 = isTime(end.value) ? end.value : "";
+    if (s0 && e0 && e0 <= s0) { err.textContent = "La fin doit être après le début."; return; }
+    const fields = { title: t, date: date.value, start: s0, end: s0 ? e0 : "", place: place.value.trim().slice(0, 80), note: note.value.trim().slice(0, 300) };
+    if (editing) Object.assign(e, fields); else data.events.push({ id: uid(), ...fields });
+    if (!save()) { err.textContent = "Impossible d'enregistrer : stockage plein ou bloqué."; return; }
+    agendaDay = fields.date;
+    closeSheet(); render("fade"); toast(editing ? "Rendez-vous modifié" : "Rendez-vous ajouté");
+  });
+  openSheet(form);
+  if (!editing) setTimeout(() => title.focus(), 60);
 }
 
 // ---------- Feuilles d'ajout et de modification ----------
@@ -1839,7 +2707,7 @@ function opSheet(op, presetSection) {
   const urssafHint = h("p", { class: "hint urs-hint" });
   const updateHint = () => {
     const checked = form.querySelector("input[type=radio]:checked");
-    const c = parseAmount(amount.value), rate = rateOf(select.value);
+    const c = parseAmount(amount.value), rate = rateOf(select.value, isDate(date.value) ? date.value : todayISO());
     urssafHint.textContent = checked && checked.value === "rev" && c && rate ? `À garder pour l'URSSAF : ${money(Math.round((c * rate) / 100))} (${pctText(rate)})` : "";
     const out = !checked || checked.value !== "rev";
     needWrap.hidden = !out; fuelBtn.hidden = !out; if (!out) fuel.hidden = true;
@@ -1882,7 +2750,8 @@ function opSheet(op, presetSection) {
     else data.ops.push({ id, ...fields, rec: op && op.rec ? op.rec : "" });
     if (!save()) { err.textContent = "Impossible d'enregistrer : stockage plein ou bloqué. Fais une sauvegarde."; return; }
     closeSheet(); render("fade");
-    toast(pendingBox.checked ? "Ajoutée aux opérations à clarifier" : editing ? "Opération modifiée" : "Opération ajoutée");
+    const tip = !pendingBox.checked && !editing && type === "rev" ? goalTip(fields) : "";
+    toast((pendingBox.checked ? "Ajoutée aux opérations à clarifier" : editing ? "Opération modifiée" : "Opération ajoutée") + (tip ? ". " + tip : ""), !!tip);
   });
   openSheet(form);
   updateHint();
@@ -1943,6 +2812,19 @@ function sectionSheet(sec) {
     if (k === "perso") customWrap.hidden = true;
   };
   kinds.addEventListener("change", syncKind);
+  // Changement de taux : par défaut à partir d'aujourd'hui, les revenus d'avant gardent l'ancien taux.
+  const hasPast = editing && opsOf(sec.id).some((o) => o.type === "rev" && o.date < todayISO());
+  const whenName = "w-" + uid();
+  const whenWrap = h("div", { class: "field when", hidden: true }, h("span", { text: "Ce nouveau taux s'applique…" }),
+    h("label", { class: "check" }, h("input", { type: "radio", name: whenName, value: "today", checked: true }), h("span", { text: "À partir d'aujourd'hui : tes revenus d'avant gardent leur ancien taux" })),
+    h("label", { class: "check" }, h("input", { type: "radio", name: whenName, value: "all" }), h("span", { text: "Sur tout l'historique (pour corriger une erreur)" })));
+  const formRate = () => {
+    const k = (kinds.querySelector("input:checked") || {}).value || "service";
+    if (k === "perso") return 0;
+    return tax.value === "custom" ? clampNum(custom.value.replace(",", "."), 0, 50, NaN, 10) : clampNum(tax.value, 0, 50, 0, 10);
+  };
+  const syncWhen = () => { if (!hasPast) return; const r = formRate(); whenWrap.hidden = !(Number.isFinite(r) && r !== sec.rate); };
+  kinds.addEventListener("change", syncWhen); tax.addEventListener("change", syncWhen); custom.addEventListener("input", syncWhen);
   const form = formWith(err,
     h("h2", { id: "sheet-title", text: editing ? "Modifier l'activité" : "Nouvelle activité" }),
     !editing && archivedSecs().length ? h("button", { type: "button", class: "arch-btn", onclick: archivedSheet },
@@ -1950,7 +2832,7 @@ function sectionSheet(sec) {
     h("label", { class: "field" }, h("span", { text: "Nom" }), name),
     err,
     h("div", { class: "field" }, h("span", { text: "Quel genre d'activité ?" }), kinds),
-    taxWrap, customWrap,
+    taxWrap, customWrap, whenWrap,
     taxHint,
     h("label", { class: "check premium-check" }, prem, h("span", null, h("strong", { text: "Activité principale" }), h("span", { class: "sub-hint", text: "Pour tes activités de long terme : couleur premium (or, argent, écaille…) et suppression protégée par une double confirmation." }))),
     premWrap, normalPicker,
@@ -1975,10 +2857,20 @@ function sectionSheet(sec) {
     const pk = prem.checked ? ((premPicker.querySelector("input:checked") || {}).value || "gold") : "";
     const fields = { name: n, color: pk && PREMIUM[pk] ? PREMIUM[pk].hex : pickedColor(form), premium: PREMIUM[pk] ? pk : "", pinned: pin.checked,
       kind: Object.keys(KINDS).includes(kind) ? kind : "service", rate };
-    if (editing) Object.assign(sec, fields);
-    else data.sections.push({ id: uid(), notes: "", ...fields });
+    let msg = editing ? "Activité modifiée" : "Activité créée";
+    if (editing) {
+      if (rate !== sec.rate) {
+        const when = (form.querySelector(`input[name="${whenName}"]:checked`) || {}).value;
+        if (hasPast && when !== "all") {
+          const t0 = todayISO();
+          sec.rates = sec.rates.filter((r) => r.from < t0).concat({ from: t0, rate });
+          msg = `Nouveau taux appliqué à partir d'aujourd'hui (${pctText(rate)})`;
+        } else sec.rates = [{ from: "2000-01-01", rate }];
+      }
+      Object.assign(sec, fields);
+    } else data.sections.push({ id: uid(), notes: "", ...fields, rates: [{ from: "2000-01-01", rate }] });
     if (!save()) { err.textContent = "Impossible d'enregistrer : stockage plein ou bloqué."; return; }
-    closeSheet(); render("fade"); toast(editing ? "Activité modifiée" : "Activité créée");
+    closeSheet(); render("fade"); toast(msg);
   });
   openSheet(form);
   syncKind(); syncPrem();
@@ -2058,11 +2950,12 @@ function contribSheet(g) {
 }
 
 // Petit message de confirmation en bas de l'écran.
-function toast(msg) {
-  const t = h("div", { class: "toast", role: "status", text: msg });
+function toast(msg, long) {
+  const t = h("div", { class: "toast" + (long ? " long" : ""), role: "status", text: msg });
   document.body.append(t);
-  setTimeout(() => t.classList.add("out"), 1800);
-  setTimeout(() => t.remove(), 2300);
+  const d = long ? 4500 : 1800;
+  setTimeout(() => t.classList.add("out"), d);
+  setTimeout(() => t.remove(), d + 500);
 }
 
 // ---------- Sauvegarde / restauration ----------
@@ -2094,18 +2987,14 @@ async function importData(ev) {
 // ---------- Affichage ----------
 const app = document.getElementById("app");
 function render(dir) {
+  if (document.getElementById("lock")) return;
   const r = currentRoute();
-  const views = { dash: dashView, activites: activitiesView, operations: operationsView, recurrent: recurringView, calendrier: calendarView,
-    objectifs: goalsView, urssaf: urssafView, notes: notesView, analyse: analysisView, sauvegarde: backupView };
   if (r.page !== "dash" && r.page !== "act") lastHero = 0;
-  const view = r.page === "act" ? activityView(r.sec, r.tab) : views[r.page]();
+  const kids = buildView(r);
   // Les boutons flottants vivent hors de la page animée : ils restent fixés en bas de l'écran.
-  const kids = view.filter(Boolean), floats = kids.filter((el) => el.classList && el.classList.contains("fab-zone"));
-  app.replaceChildren(...kids.filter((el) => !floats.includes(el)));
-  let floatBox = document.getElementById("float");
-  if (!floatBox) { floatBox = h("div", { id: "float" }); document.body.append(floatBox); }
-  floatBox.replaceChildren(...floats);
-  if (!saveOk) app.prepend(h("div", { class: "banner", role: "alert", text: "Attention : l'appli n'arrive pas à enregistrer sur cet appareil. Va dans Menu, puis Sauvegarde." }));
+  app.replaceChildren(...kids.filter((el) => !isFloat(el)));
+  floatBox().replaceChildren(...kids.filter(isFloat));
+  if (!saveOk) app.prepend(h("div", { class: "banner", role: "alert", text: "Attention : l'appli n'arrive pas à enregistrer sur cet appareil. Va dans Menu, puis Réglages et sauvegarde." }));
   app.classList.toggle("is-analyse", r.page === "analyse");
   if (dir && !REDUCED) {
     app.classList.remove("in-left", "in-right", "in-fade", "in-from-left", "in-from-right");
@@ -2118,6 +3007,7 @@ document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible" && applyRecurring()) render("fade");
 });
 addEventListener("hashchange", () => {
+  if (skipRender) { skipRender = false; lastHash = location.hash; return; }
   closeSheet();
   if (menu.open) menu.close();
   lastHero = 0;
@@ -2126,7 +3016,16 @@ addEventListener("hashchange", () => {
   if (location.hash !== lastHash) window.scrollTo(0, 0);
   lastHash = location.hash;
 });
-render("fade");
+// Démarrage : si le stockage principal est vide, l'appli reprend sa copie automatique ; puis le verrou s'il est activé.
+(async function boot() {
+  try {
+    if (!localStorage.getItem(KEY)) {
+      const back = await idbGet("latest");
+      if (back) { data = clean(JSON.parse(back)); applyRecurring(); save(); }
+    } else scheduleCopy();
+  } catch (e) {}
+  if (!showLock(true)) render("fade");
+})();
 
 // Quand une nouvelle version arrive, l'appli se recharge une fois toute seule pour l'afficher.
 if ("serviceWorker" in navigator && location.protocol === "https:") {

@@ -1,9 +1,9 @@
 "use strict";
 // Change ce numéro à chaque nouvelle version pour que les appareils récupèrent la mise à jour.
-const CACHE = "mon-appli-v4.0.1";
-const V = "4.0.1";
+const CACHE = "mon-appli-v5.0";
+const V = "5.0";
 const FILES = ["./", "index.html", "style.css?v=" + V, "app.js?v=" + V, "manifest.webmanifest",
-               "icon-180.png", "icon-192.png", "icon-512.png"];
+               "logo-180.png", "logo-192.png", "logo-512.png"];
 
 // À l'installation, on va chercher les fichiers sur le serveur, jamais dans un vieux cache.
 self.addEventListener("install", (e) => {
