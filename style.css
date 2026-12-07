@@ -302,7 +302,8 @@ dialog#sheet::backdrop { background:rgba(17,17,17,.35); }
 .an-total { border-bottom:0 !important; font-size:17px; }
 .an-total span { color:var(--ink) !important; font-weight:600; }
 .group.flat { border:0; border-radius:0; margin:0; }
-.row.static { cursor:default; padding-left:0; padding-right:0; }
+.row.static { cursor:default; }
+.group.flat .row.static { padding-left:0; padding-right:0; }
 .row.static:active { background:none; }
 .ask { background:var(--accent-soft); }
 a.btn { text-decoration:none; display:inline-block; }
@@ -331,3 +332,73 @@ a.btn { text-decoration:none; display:inline-block; }
   @keyframes toastIn { from { opacity:0; transform:translate(-50%, 10px); } to { opacity:1; transform:translate(-50%, 0); } }
   .tabs > button, .tabs > a { transition: color .15s ease, border-color .2s ease; }
 }
+
+/* ===== Version 3.0 ===== */
+/* Appui long : pas de menu de l'iPhone ni de sélection de texte sur les activités */
+.row, .pin, .m-item, .act-item { -webkit-touch-callout:none; -webkit-user-select:none; user-select:none; }
+button.m-item { appearance:none; border:0; background:none; width:100%; text-align:left; cursor:pointer; font:inherit; }
+button.m-item.m-sub { font-size:15px; font-weight:500; }
+button.pin { text-align:left; cursor:pointer; font:inherit; }
+
+/* Feuille d'actions (appui long) */
+.actions { display:flex; flex-direction:column; gap:8px; }
+.act-head { display:flex; align-items:center; gap:10px; padding:2px 4px 10px; border-bottom:1px solid var(--hair); margin-bottom:4px; font-size:18px; }
+.act-head .dot { width:12px; height:12px; border-radius:50%; }
+.act-head strong { flex:1; }
+.act-item { appearance:none; border:1px solid var(--line); background:var(--paper); border-radius:14px; padding:14px 16px; text-align:left; font-size:17px; font-weight:600; cursor:pointer; }
+.act-item.danger { color:var(--loss); border-color:var(--loss); }
+.act-item.cancel { border-color:var(--hair); color:var(--muted); text-align:center; }
+
+/* Opérations à clarifier : petite pastille discrète */
+.pending-chip { appearance:none; display:inline-flex; align-items:center; gap:8px; margin:10px 0 0; border:1px solid var(--hair); background:var(--paper);
+  border-radius:999px; padding:6px 12px; font-size:13px; color:var(--muted); cursor:pointer; }
+.pending-chip.late { color:var(--loss); border-color:color-mix(in srgb, var(--loss) 40%, transparent); }
+.pc-dot { width:7px; height:7px; border-radius:50%; background:var(--accent); flex:none; }
+.pending-chip.late .pc-dot { background:var(--loss); }
+.pend { align-items:flex-start; }
+.pend-btns { display:flex; gap:6px; flex-wrap:wrap; margin-top:8px; }
+.small-btn { padding:7px 12px; font-size:14px; }
+.sheet-close { margin-top:14px; }
+
+/* Ce que tu peux garder */
+.rep .an-rows { margin-top:0; }
+.split { display:flex; height:12px; border-radius:999px; overflow:hidden; gap:2px; margin:12px 0 10px; background:var(--hair); }
+.split > span { display:block; min-width:4px; }
+.sp-reinv { background:var(--invest); } .sp-save { background:var(--accent); } .sp-spend { background:var(--gain); }
+.split-legend { display:grid; gap:6px; }
+.sl { display:flex; align-items:center; gap:8px; font-size:15px; }
+.sl span:nth-child(2) { flex:1; color:var(--muted); }
+.sl-dot { width:10px; height:10px; border-radius:3px; flex:none; }
+@media (prefers-reduced-motion: no-preference) {
+  .split > span { animation: grow .7s cubic-bezier(.2,.8,.2,1) both; transform-origin:left; }
+  @keyframes grow { from { transform:scaleX(0); } to { transform:none; } }
+}
+
+/* Calendrier : versement attendu */
+.cal-day { position:relative; }
+.cal-exp { position:absolute; top:4px; right:5px; width:6px; height:6px; border-radius:50%; background:var(--accent); }
+
+/* Type d'activité */
+.kinds { display:grid; gap:8px; }
+.kind { position:relative; display:block; }
+.kind input { position:absolute; opacity:0; pointer-events:none; }
+.kind-box { display:flex; flex-direction:column; gap:2px; border:1px solid var(--hair); border-radius:12px; padding:10px 12px; cursor:pointer; }
+.kind-box strong { font-size:16px; color:var(--ink); }
+.kind-box span { font-size:13px; color:var(--muted); }
+.kind input:checked + .kind-box { border-color:var(--accent); background:var(--accent-soft); box-shadow:0 0 0 1px var(--accent); }
+.kind input:focus-visible + .kind-box { outline:2px solid var(--accent); outline-offset:2px; }
+.range { display:flex; align-items:center; gap:12px; }
+.range input { flex:1; accent-color:var(--accent); }
+.urs-hint { color:var(--accent); font-weight:600; margin-top:-4px; min-height:0; }
+.urs-hint:empty { display:none; }
+
+/* Récurrent et URSSAF */
+.tiles.two { grid-template-columns:repeat(2, 1fr); }
+.row.paused { opacity:.55; }
+.urs-st { font-size:14px; }
+.urs-paid { color:var(--gain); font-size:15px; font-weight:700; white-space:nowrap; }
+.info { border-color:var(--hair); }
+.info p { margin:0 0 8px; }
+.lead.pad { padding:12px 14px; margin:0; }
+.foot { margin:6px 0 12px; }
+[hidden] { display:none !important; }
