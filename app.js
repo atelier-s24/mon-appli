@@ -5,7 +5,7 @@
 // - le texte saisi n'est jamais injecté en HTML (on crée les éléments un par un, jamais innerHTML) ;
 // - tout ce qui est chargé (stockage ou import) est revérifié champ par champ.
 
-const VERSION = "5.3";
+const VERSION = "5.4";
 const KEY = "monAppli.data";
 const MAX_IMPORT_BYTES = 5 * 1024 * 1024;
 const MAX_CENTS = 10000000000; // 100 millions d'euros
@@ -35,7 +35,7 @@ const PREMIUM = {
 };
 const CONSEILLER_URL = "https://claude.ai/artifact/1kMWzyiGnuXj4VQra35V3a";
 const PAYS = { "": "Non précisé", virement: "Virement", plateforme: "Versement de la plateforme", carte: "Carte", especes: "Espèces" };
-const FREQS = { week: "Chaque semaine", month: "Chaque mois", year: "Chaque année" };
+const FREQS = { week: "Chaque semaine", month: "Chaque mois", year: "Chaque année", days: "Tous les X jours" };
 const MONTHS = ["janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc."];
 const MONTHS_LONG = ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre", "novembre", "décembre"];
 const DAYS = ["dimanche", "lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi"];
@@ -193,7 +193,7 @@ function clean(obj) {
       const c = okCents(r.cents);
       if (c === null) continue;
       d.recurring.push({ id: r.id, sectionId: r.sectionId, type: r.type, cents: c, freq: r.freq, next: r.next,
-        day: clampNum(r.day, 1, 31, Number(r.next.slice(8)), 1), label: str(r.label, 80).trim(), paused: r.paused === true, need: r.need === true && r.type !== "rev" });
+        day: clampNum(r.day, 1, 31, Number(r.next.slice(8)), 1), every: r.freq === "days" ? clampNum(r.every, 1, 365, 30, 1) : 0, label: str(r.label, 80).trim(), paused: r.paused === true, need: r.need === true && r.type !== "rev" });
     }
   }
   if (Array.isArray(obj.events)) {
@@ -282,9 +282,10 @@ if (navigator.storage && navigator.storage.persist) navigator.storage.persist().
 let data = load();
 
 // ---------- Opérations récurrentes ----------
-function addPeriod(iso, freq, day) {
+function addPeriod(iso, freq, day, every) {
   const d = dateOf(iso);
-  if (freq === "week") d.setDate(d.getDate() + 7);
+  if (freq === "days") d.setDate(d.getDate() + Math.max(1, every || 30));
+  else if (freq === "week") d.setDate(d.getDate() + 7);
   else if (freq === "year") d.setFullYear(d.getFullYear() + 1);
   else { d.setDate(1); d.setMonth(d.getMonth() + 1); d.setDate(Math.min(day, new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate())); }
   return isoOf(d);
@@ -298,7 +299,7 @@ function applyRecurring() {
     let guard = 0;
     while (r.next <= today && guard++ < 400) {
       data.ops.push({ id: uid(), sectionId: r.sectionId, type: r.type, cents: r.cents, date: r.next, label: r.label, pay: "", rec: r.id, need: !!r.need });
-      r.next = addPeriod(r.next, r.freq, r.day);
+      r.next = addPeriod(r.next, r.freq, r.day, r.every);
       added++;
     }
   }
@@ -572,7 +573,9 @@ function calendarBlock(ops, pend, secId) {
     const cell = h("button", { type: "button", class: cls, "aria-pressed": "false", "aria-label": `${d} ${MONTHS_LONG[M]} : ${x ? signed(net) : "aucune opération"}${exp.length ? ", versement attendu" : ""}${rec.length ? ", opération récurrente prévue" : ""}` },
       h("span", { class: "cal-n", text: String(d) }), x ? h("span", { class: "cal-v num", text: compact(net) }) : null,
       exp.length ? h("span", { class: "cal-exp", "aria-hidden": "true" }) : null,
-      rec.length ? h("span", { class: "cal-rec", "aria-hidden": "true" }) : null);
+      rec.length ? h("span", { class: "cal-recs", "aria-hidden": "true" },
+        rec.some((x) => x.type === "rev") ? h("span", { class: "cal-rec in" }) : null,
+        rec.some((x) => x.type !== "rev") ? h("span", { class: "cal-rec out" }) : null) : null);
     cell.addEventListener("click", () => {
       grid.querySelectorAll('[aria-pressed="true"]').forEach((b) => b.setAttribute("aria-pressed", "false"));
       cell.setAttribute("aria-pressed", "true");
@@ -669,7 +672,7 @@ function pager(currentId) {
     if (currentId === sec.id) d.style.background = sec.color;
     dots.push(d);
   }
-  return h("div", { class: "pager", "aria-hidden": "true" }, dots, h("span", { class: "pg-hint", text: currentId === null ? "Glisse vers la gauche pour tes activités" : "" }));
+  return h("div", { class: "pager", "aria-hidden": "true" }, dots, h("span", { class: "pg-hint", text: currentId === null ? capFirst(longDay(todayISO())) : "" }));
 }
 function swipeTarget(dir) {
   const r = currentRoute(), order = swipeOrder();
@@ -686,11 +689,11 @@ const swipePage = () => { const r = currentRoute(); return r.page === "dash" || 
 
 // ---------- Tableau de bord ----------
 function dashView() {
-  const view = [...pageHeader("Dashboard", null, null, "top-dash"), pager(null), lockInvite(), pendingChip(null), backupBanner()];
+  const view = [...pageHeader("Dashboard", null, null, "top-dash"), pager(null)];
   if (data.sections.length === 0) { view.push(firstActivityCard(), h("div", { class: "fab-zone" }, h("button", { class: "voice-ball", type: "button", "aria-label": "Parler à l'appli", onclick: voiceSheet }, micIcon(26)))); return view; }
   // Le principal d'abord : le résultat, la courbe, puis le détail par activité et la répartition.
   const [hero, tl] = heroBlock(data.ops);
-  view.push(periodControl(), hero, lineChart(data.ops, liveSecs()), tl, activitiesTable(data.ops), repartitionBlock(data.ops));
+  view.push(periodControl(), hero, lineChart(data.ops, liveSecs()), tl, todoCard(), activitiesTable(data.ops), repartitionBlock(data.ops));
   view.push(adviceTeaser(), upcomingCard(7), forecastBlock());
   view.push(fab(null));
   return view;
@@ -758,9 +761,13 @@ function opsList(all, presetId, showSection) {
 }
 
 // ---------- Calendrier ----------
+function calLegend() {
+  const item = (cls, label) => h("span", { class: "lg-item" }, h("span", { class: "lg-sw " + cls, "aria-hidden": "true" }), h("span", { text: label }));
+  return h("div", { class: "cal-legend" }, item("lg-gain", "Gagné"), item("lg-loss", "Perdu"), item("lg-exp", "Paiement attendu"), item("lg-in", "Revenu prévu"), item("lg-out", "Dépense prévue"));
+}
 function calendarView() {
   const view = [...pageHeader("Calendrier"), pendingChip(null),
-    h("p", { class: "lead", text: "Vert : le jour t'a rapporté de l'argent. Rouge : il t'en a coûté. Point bleu : un versement est attendu. Trait orange : une opération récurrente est prévue." }),
+    calLegend(),
     calendarBlock(data.ops, pendingList(null)), agendaBlock(), upcomingCard(30)];
   if (data.sections.length) view.push(fab(null));
   return view;
@@ -870,7 +877,7 @@ function summaryText() {
   }
   if (data.recurring.length) {
     lines.push("\nOpérations récurrentes :");
-    for (const r of data.recurring) lines.push(`- ${recName(r)} : ${TYPE_LABEL[r.type].toLowerCase()} de ${money(r.cents)}, ${FREQS[r.freq].toLowerCase()}${r.paused ? " (en pause)" : ""}`);
+    for (const r of data.recurring) lines.push(`- ${recName(r)} : ${TYPE_LABEL[r.type].toLowerCase()} de ${money(r.cents)}, ${freqText(r).toLowerCase()}${r.paused ? " (en pause)" : ""}`);
   }
   lines.push("\nMa question : ");
   return lines.join("\n");
@@ -1123,7 +1130,8 @@ function aiCard() {
   return h("section", { class: "card an ask" },
     h("div", { class: "card-head" }, h("h2", { text: "Aller plus loin avec l'IA" })),
     h("p", { text: "Ton conseiller Claude répond à tes questions avec tes vrais chiffres, tes notes et ton agenda. Pose-lui une question précise : « Je fais quoi de mes 300 € ce mois-ci ? »" }),
-    h("div", { class: "btns" }, h("button", { class: "btn primary", type: "button", text: "Envoyer mes données à l'IA", onclick: () => {
+    h("div", { class: "btns" }, h("button", { class: "btn claude-btn", type: "button", onclick: () => claudeImport() }, ic("claude", 18), h("span", { text: "Coller depuis Claude" })),
+      h("button", { class: "btn primary", type: "button", text: "Envoyer mes données à l'IA", onclick: () => {
       // Copie et ouverture dans le même geste : l'iPhone l'autorise.
       const p = navigator.clipboard ? navigator.clipboard.writeText(advisorPayload()) : Promise.reject();
       window.open(CONSEILLER_URL, "_blank", "noopener");
@@ -1208,7 +1216,7 @@ function recurringBetween(from, to, secId) {
   for (const r of data.recurring) {
     if (r.paused || (secId && r.sectionId !== secId)) continue;
     let d = r.next, guard = 0;
-    while (d <= to && guard++ < 400) { if (d >= from) out.push({ r, date: d }); d = addPeriod(d, r.freq, r.day); }
+    while (d <= to && guard++ < 400) { if (d >= from) out.push({ r, date: d }); d = addPeriod(d, r.freq, r.day, r.every); }
   }
   return out.sort((a, b) => (a.date < b.date ? -1 : 1));
 }
@@ -1236,6 +1244,420 @@ function lockInvite() {
     h("span", { text: "Protège tes comptes : Face ID à chaque ouverture." }),
     h("button", { class: "link", type: "button", text: "Activer", onclick: pinSetup }),
     h("button", { class: "link muted", type: "button", text: "Plus tard", onclick: () => { data.settings.lockLater = todayISO(); save(); render(null); } }));
+}
+
+
+// ---------- 5.4 : fréquence libre pour le récurrent ----------
+const freqText = (r) => (r.freq === "days" ? `Tous les ${r.every || 30} jours` : FREQS[r.freq]);
+
+// ---------- 5.4 : icônes du menu (traits fins, même famille que les autres) ----------
+const ICONS = {
+  search: ["M9 3.5a5.5 5.5 0 100 11 5.5 5.5 0 000-11z", "M13.2 13.2l3.8 3.8"],
+  acts: ["M3.5 3.5h5v5h-5z", "M11.5 3.5h5v5h-5z", "M3.5 11.5h5v5h-5z", "M11.5 11.5h5v5h-5z"],
+  daily: ["M4.5 7.5h11l-.9 9h-9.2z", "M7.5 7.5V6a2.5 2.5 0 015 0v1.5"],
+  rec: ["M4 9a6 6 0 0110.3-4.2L16 6.5", "M16 3v3.5h-3.5", "M16 11a6 6 0 01-10.3 4.2L4 13.5", "M4 17v-3.5h3.5"],
+  jar: ["M6.5 3.5h7", "M7 3.5v2L5 8v7.5a1.5 1.5 0 001.5 1.5h7a1.5 1.5 0 001.5-1.5V8l-2-2.5v-2", "M7.5 11.5h5"],
+  goal: ["M10 3a7 7 0 100 14 7 7 0 000-14z", "M10 6.5a3.5 3.5 0 100 7 3.5 3.5 0 000-7z", "M10 9.3a.7.7 0 100 1.4.7.7 0 000-1.4z"],
+  cal: ["M3.5 5h13v11.5h-13z", "M3.5 8.5h13", "M7 3v3.5", "M13 3v3.5"],
+  note: ["M5 2.5h7l3.5 3.5v11.5h-10.5z", "M12 2.5V6h3.5", "M7.5 10h5", "M7.5 13h5"],
+  bank: ["M3 8l7-4.5L17 8z", "M5 8.5v6", "M8.3 8.5v6", "M11.7 8.5v6", "M15 8.5v6", "M3 16.5h14"],
+  gear: ["M10 7.4a2.6 2.6 0 100 5.2 2.6 2.6 0 000-5.2z", "M10 2.5v2.2", "M10 15.3v2.2", "M2.5 10h2.2", "M15.3 10h2.2", "M4.7 4.7l1.6 1.6", "M13.7 13.7l1.6 1.6", "M4.7 15.3l1.6-1.6", "M13.7 6.3l1.6-1.6"],
+  claude: ["M4 4h12a1.5 1.5 0 011.5 1.5v7A1.5 1.5 0 0116 14H9l-4 3v-3H4a1.5 1.5 0 01-1.5-1.5v-7A1.5 1.5 0 014 4z", "M7 9h6"],
+};
+function ic(name, size) {
+  return s("svg", { class: "ic", viewBox: "0 0 20 20", width: String(size || 20), height: String(size || 20), "aria-hidden": "true" },
+    ICONS[name].map((d) => s("path", { d, fill: "none", stroke: "currentColor", "stroke-width": "1.6", "stroke-linecap": "round", "stroke-linejoin": "round" })));
+}
+
+// Petits repères gris à droite des lignes du menu, comme dans Réglages de l'iPhone.
+function menuMeta() {
+  const today = todayISO(), m = monthRange(0), mops = between(data.ops, m.from, today), meta = {};
+  const amt = (c) => compact(c).replace(/^[+−-]/, "") + " €";
+  meta.acts = String(liveSecs().length);
+  const daily = dailyOps(mops).reduce((a, o) => a + o.cents, 0);
+  if (daily) meta.daily = "−" + amt(daily);
+  const nextRec = recurringBetween(today, isoOf(new Date(Date.now() + 45 * 86400000)))[0];
+  if (nextRec) { const d = Math.round((dateOf(nextRec.date) - dateOf(today)) / 86400000); meta.rec = d === 0 ? "aujourd'hui" : d === 1 ? "demain" : `dans ${d} j`; }
+  const g = gestionOf(mops);
+  if (g.saveAmt > 0) meta.jar = amt(g.saveAmt);
+  const tg = data.goals.reduce((a, x) => a + x.target, 0), sv = data.goals.reduce((a, x) => a + goalStats(x).saved, 0);
+  if (tg) meta.goal = Math.min(100, Math.round((sv / tg) * 100)) + " %";
+  const evToday = data.events.filter((e) => e.date === today).length;
+  const nextEv = data.events.filter((e) => e.date >= today).sort(evSort)[0];
+  if (evToday) meta.cal = `${evToday} rdv`;
+  else if (nextEv) meta.cal = niceDate(nextEv.date);
+  if (data.notesList.length) meta.note = String(data.notesList.length);
+  const urs = urssafOf(mops);
+  if (urs) meta.urssaf = amt(urs);
+  return meta;
+}
+
+// ---------- 5.4 : recherche dans toute l'appli ----------
+function searchSheet() {
+  const input = h("input", { type: "search", class: "search-in", placeholder: "Opération, note, rendez-vous, montant…", "aria-label": "Rechercher", autocomplete: "off", enterkeyhint: "search" });
+  const res = h("div", { class: "search-res", "aria-live": "polite" });
+  const open = (fn) => () => { closeSheet(); setTimeout(fn, REDUCED ? 0 : 220); };
+  const group = (title, rows) => (rows.length ? [h("h3", { class: "search-h", text: `${title} (${rows.length})` }), h("div", { class: "group" }, rows.slice(0, 25))] : []);
+  const run = () => {
+    const raw = input.value.trim(), q = norm(raw);
+    res.replaceChildren();
+    if (q.length < 2) { res.append(h("p", { class: "muted small search-empty", text: "Tape au moins 2 lettres, ou un montant comme 25 ou 12,50." })); return; }
+    const num = /^\d+([.,]\d{1,2})?$/.test(raw) ? Math.round(parseFloat(raw.replace(",", ".")) * 100) : null;
+    const hit = (txt) => norm(txt || "").includes(q);
+    const amtHit = (c) => num !== null && (c === num || amountText(c).startsWith(raw.replace(".", ",")));
+    const secName = (id) => (sectionById(id) ? sectionById(id).name : "");
+    const acts = data.sections.filter((x) => hit(x.name)).map((x) => h("button", { type: "button", class: "row", onclick: open(() => go(actHref(x), "fade")) },
+      secDot(x), h("span", { class: "main" }, h("span", { class: "name", text: x.name }), h("span", { class: "sub", text: x.archived ? "Archivée" : KINDS[x.kind].label })), h("span", { class: "chev", "aria-hidden": "true", text: "›" })));
+    const ops = data.ops.filter((o) => hit(o.label) || hit(secName(o.sectionId)) || amtHit(o.cents) || (o.cat && hit(DAILY_LABEL[o.cat])))
+      .sort((a, b) => (a.date < b.date ? 1 : -1)).map((o) => {
+        const v = netOf(o), sec = sectionById(o.sectionId);
+        return h("button", { type: "button", class: "row", onclick: open(() => opSheet(o)) }, sec ? secDot(sec) : null,
+          h("span", { class: "main" }, h("span", { class: "name", text: o.label || TYPE_LABEL[o.type] }), h("span", { class: "sub", text: `${niceDate(o.date)}${sec ? ", " + sec.name : ""}` })),
+          h("span", { class: "amt num " + (o.type === "inv" ? "" : tone(v)), text: signed(v) }));
+      });
+    const notes = data.notesList.filter((n) => hit(n.body)).map((n) => h("button", { type: "button", class: "row", onclick: open(() => noteSheet(n)) },
+      h("span", { class: "main" }, h("span", { class: "name", text: noteTitle(n) }), h("span", { class: "sub", text: secName(n.sectionId) || "Note générale" }))));
+    const evs = data.events.filter((e) => hit(e.title) || hit(e.place) || hit(e.note)).sort(evSort).map((e) => h("button", { type: "button", class: "row", onclick: open(() => eventSheet(e)) },
+      h("span", { class: "main" }, h("span", { class: "name", text: e.title }), h("span", { class: "sub", text: capFirst(longDay(e.date)) + (e.start ? " à " + e.start : "") + (e.place ? ", " + e.place : "") }))));
+    const recs = data.recurring.filter((r) => hit(recName(r)) || amtHit(r.cents)).map((r) => h("button", { type: "button", class: "row", onclick: open(() => recurringSheet(r)) },
+      h("span", { class: "main" }, h("span", { class: "name", text: recName(r) }), h("span", { class: "sub", text: freqText(r) })),
+      h("span", { class: "amt num " + (r.type === "rev" ? "gain" : "loss"), text: recSigned(r) })));
+    const goals = data.goals.filter((g) => hit(g.name)).map((g) => h("button", { type: "button", class: "row", onclick: open(() => go("#/objectifs", "fade")) },
+      h("span", { class: "main" }, h("span", { class: "name", text: g.name }), h("span", { class: "sub", text: `${money(goalStats(g).saved)} sur ${money(g.target)}` }))));
+    const all = [...group("Activités", acts), ...group("Opérations", ops), ...group("Notes", notes), ...group("Rendez-vous", evs), ...group("Récurrent", recs), ...group("Objectifs", goals)];
+    if (!all.length) res.append(h("p", { class: "muted small search-empty", text: `Rien trouvé pour « ${raw} ».` }));
+    else res.append(...all);
+  };
+  input.addEventListener("input", run);
+  openSheet(h("div", { class: "search" }, h("h2", { id: "sheet-title", text: "Rechercher" }), h("div", { class: "search-box" }, ic("search", 18), input), res), "search-sheet");
+  run();
+  setTimeout(() => input.focus(), 60);
+}
+
+// ---------- 5.4 : Claude remplit l'appli ----------
+// Dans une conversation du projet, Claude écrit un bloc #MESCOMPTES … #FIN. Tu copies sa réponse,
+// tu touches « Coller depuis Claude » : l'appli lit le bloc, te montre chaque ligne, et n'ajoute rien sans ton accord.
+const CLAUDE_TAG = "#MESCOMPTES";
+function looseDate(t) {
+  const v = norm(String(t || "").trim());
+  const now = new Date();
+  if (!v || v === "aujourd'hui" || v === "aujourdhui") return todayISO();
+  if (v === "hier") return isoOf(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1));
+  if (v === "demain") return isoOf(new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1));
+  if (/^\d{4}-\d{2}-\d{2}$/.test(v)) return isDate(v) ? v : null;
+  const m = v.match(/^(\d{1,2})\/(\d{1,2})(?:\/(\d{2}|\d{4}))?$/);
+  if (m) { const y = m[3] ? (m[3].length === 2 ? 2000 + Number(m[3]) : Number(m[3])) : now.getFullYear(); const iso = `${y}-${pad(Number(m[2]))}-${pad(Number(m[1]))}`; return isDate(iso) ? iso : null; }
+  return null;
+}
+function secByName(name) {
+  const n = norm(String(name || "").trim());
+  if (!n) return null;
+  return liveSecs().find((x) => norm(x.name) === n) || findSection(n) || null;
+}
+function parseClaude(text) {
+  const t = String(text || "");
+  const a = t.toUpperCase().indexOf(CLAUDE_TAG);
+  if (a < 0) return null;
+  const b = t.toUpperCase().indexOf("#FIN", a);
+  const body = t.slice(a + CLAUDE_TAG.length, b > a ? b : undefined).slice(0, 20000);
+  const items = [], errors = [];
+  const TYPES = { revenu: "rev", depense: "dep", investi: "inv" };
+  for (const raw of body.split(/\r?\n/).slice(0, 200)) {
+    const line = raw.replace(/^[\s>*`•-]+/, "").replace(/`+$/, "").trim();
+    if (!line) continue;
+    const f = line.split(";").map((x) => x.trim());
+    const k = norm(f[0]).replace(/[^a-z]/g, "");
+    const fail = (why) => errors.push(`« ${line.slice(0, 60)} » : ${why}`);
+    if (TYPES[k] || k === "attente") {
+      const type = TYPES[k] || "rev", cents = parseAmount(f[1] || ""), date = looseDate(f[4]);
+      if (cents === null) { fail("montant illisible"); continue; }
+      if (!date) { fail("date illisible"); continue; }
+      const sec = secByName(f[2]);
+      const it = { kind: k === "attente" ? "pend" : "op", type, cents, date, label: (f[3] || "").slice(0, 80), sec, secName: f[2] || "",
+        need: type !== "rev" && norm(f[5] || "") === "obligatoire", expected: k === "attente" ? looseDate(f[5]) || date : "" };
+      it.text = k === "attente" ? `En attente : +${money(cents)}, ${it.label || "sans description"}, prévu le ${niceDate(it.expected)}`
+        : `${TYPE_LABEL[type]} : ${type === "rev" ? "+" : "−"}${money(cents)}, ${it.label || "sans description"}, ${niceDate(date)}${it.need ? ", obligatoire" : ""}`;
+      items.push(it);
+    } else if (k === "quotidien") {
+      const cents = parseAmount(f[1] || ""), date = looseDate(f[4]);
+      if (cents === null || !date) { fail("montant ou date illisible"); continue; }
+      const cat = DAILY_CATS.find(([key, l]) => norm(l) === norm(f[2] || "") || key === norm(f[2] || "")) ;
+      const c = cat ? cat[0] : "autre";
+      items.push({ kind: "daily", cents, date, cat: c, label: (f[3] || DAILY_LABEL[c]).slice(0, 80), text: `Quotidien (${DAILY_LABEL[c]}) : −${money(cents)}, ${f[3] || DAILY_LABEL[c]}, ${niceDate(date)}` });
+    } else if (k === "recurrent") {
+      const type = TYPES[norm(f[1] || "").replace(/[^a-z]/g, "")], cents = parseAmount(f[2] || ""), next = looseDate(f[5]);
+      if (!type || cents === null || !next) { fail("type, montant ou date illisible"); continue; }
+      const fq = norm(f[6] || "mois").replace(/\s/g, "");
+      let freq = "month", every = 0;
+      if (/^(semaine|hebdo)/.test(fq)) freq = "week";
+      else if (/^(an|annee|annuel)/.test(fq)) freq = "year";
+      else if (/^\d+j/.test(fq) || /^\d+jours?$/.test(fq)) { freq = "days"; every = Math.max(1, Math.min(365, parseInt(fq, 10))); }
+      const r = { type, cents, next, freq, every, day: Number(next.slice(8)), label: (f[4] || "").slice(0, 80) };
+      items.push({ kind: "rec", r, sec: secByName(f[3]), secName: f[3] || "", text: `Récurrent : ${type === "rev" ? "+" : "−"}${money(cents)}, ${r.label || "sans description"}, ${freqText(r).toLowerCase()} à partir du ${niceDate(next)}` });
+    } else if (k === "rdv" || k === "rendezvous") {
+      const date = looseDate(f[1]), start = isTime(f[2] || "") ? f[2] : "", title = (f[3] || "").slice(0, 60);
+      if (!date || !title) { fail("date ou titre manquant"); continue; }
+      items.push({ kind: "event", e: { title, date, start, end: "", place: (f[4] || "").slice(0, 80), note: "" }, text: `Rendez-vous : ${title}, ${longDay(date)}${start ? " à " + start.replace(":", "h") : ""}` });
+    } else if (k === "note") {
+      const body2 = f.slice(2).join(";").trim().slice(0, 5000);
+      if (!body2) { fail("note vide"); continue; }
+      const gen = /^(generale?s?|aucune|)$/.test(norm(f[1] || ""));
+      items.push({ kind: "note", body: body2, sec: gen ? null : secByName(f[1]), secName: gen ? "" : f[1] || "", general: gen, text: `Note : ${body2.split("\n")[0].slice(0, 80)}` });
+    } else fail("type de ligne inconnu");
+  }
+  return { items, errors };
+}
+async function claudeImport() {
+  let txt = "";
+  try { if (navigator.clipboard && navigator.clipboard.readText) txt = await navigator.clipboard.readText(); } catch (e) { txt = ""; }
+  claudeSheet(txt);
+}
+function claudeSheet(txt) {
+  const box = h("textarea", { class: "voice-text", rows: "4", maxlength: "20000", placeholder: "Colle ici la réponse de Claude (elle contient #MESCOMPTES).", "aria-label": "Réponse de Claude" });
+  const status = h("p", { class: "voice-status", "aria-live": "polite" });
+  const preview = h("div", { class: "voice-preview" });
+  const show = () => {
+    preview.replaceChildren();
+    const p = parseClaude(box.value);
+    if (!p) { status.textContent = box.value.trim() ? "Je ne trouve pas de bloc #MESCOMPTES dans ce texte. Demande à Claude de te le donner." : "Copie la réponse de Claude, puis touche « Lire ». Rien n'est ajouté sans ton accord."; return; }
+    if (!p.items.length) { status.textContent = "Le bloc est vide ou illisible."; }
+    else status.textContent = `${p.items.length} élément${p.items.length > 1 ? "s" : ""} trouvé${p.items.length > 1 ? "s" : ""}. Vérifie, puis ajoute.`;
+    const rows = p.items.map((it) => {
+      const cb = h("input", { type: "checkbox", checked: true, "aria-label": "Garder cette ligne" });
+      let sel = null;
+      const needSec = (it.kind === "op" || it.kind === "pend" || it.kind === "rec" || (it.kind === "note" && !it.general));
+      if (needSec) {
+        sel = h("select", { class: "vp-sel", "aria-label": "Activité" }, liveSecs().map((x) => h("option", { value: x.id, text: x.name })));
+        if (it.sec) sel.value = it.sec.id; else { sel.prepend(h("option", { value: "", text: `Choisis l'activité${it.secName ? " (« " + it.secName + " » inconnue)" : ""}` })); sel.value = ""; }
+      }
+      preview.append(h("div", { class: "vp-row cl-row" }, cb, h("div", { class: "cl-body" }, h("span", { text: it.text }), sel)));
+      return { it, cb, sel };
+    });
+    for (const e of p.errors) preview.append(h("p", { class: "small loss", text: "Ligne ignorée : " + e }));
+    if (!rows.length) return;
+    preview.append(h("div", { class: "btns" }, h("button", { type: "button", class: "btn primary", text: "Ajouter", onclick: () => {
+      const added = [];
+      let bad = false;
+      for (const { it, cb, sel } of rows) {
+        if (!cb.checked) continue;
+        const sid = sel ? sel.value : "";
+        if (sel && !sectionById(sid)) { sel.classList.add("bad"); bad = true; continue; }
+        if (it.kind === "op") { const o = { id: uid(), sectionId: sid, type: it.type, cents: it.cents, date: it.date, label: it.label, pay: "", rec: "", need: it.need }; added.push(["ops", o]); }
+        else if (it.kind === "pend") added.push(["pending", { id: uid(), sectionId: sid, type: "rev", cents: it.cents, date: it.date, expected: it.expected, label: it.label, pay: "", need: false }]);
+        else if (it.kind === "daily") {
+          let sec = dailySec();
+          if (!sec) { sec = { id: uid(), name: "Dépenses du quotidien", color: COLORS[3], notes: "", pinned: false, kind: "perso", rate: 0, rates: [{ from: "2000-01-01", rate: 0 }], reinvest: 0, premium: "", vl: 0 }; added.push(["sections", sec]); }
+          added.push(["ops", { id: uid(), sectionId: sec.id, type: "dep", cents: it.cents, date: it.date, label: it.label, pay: "carte", rec: "", need: false, cat: it.cat }]);
+        } else if (it.kind === "rec") added.push(["recurring", { id: uid(), sectionId: sid, ...it.r, need: false, paused: false }]);
+        else if (it.kind === "event") added.push(["events", { id: uid(), ...it.e }]);
+        else if (it.kind === "note") { const now = Date.now(); added.push(["notesList", { id: uid(), sectionId: it.general ? "" : sid, body: it.body, created: now, updated: now, pinned: false }]); }
+      }
+      if (bad) { status.textContent = "Choisis l'activité des lignes en rouge."; return; }
+      if (!added.length) { status.textContent = "Coche au moins une ligne."; return; }
+      for (const [k, x] of added) data[k].push(x);
+      const before = new Set(data.ops.map((o) => o.id));
+      applyRecurring();
+      for (const o of data.ops) if (!before.has(o.id)) added.push(["ops", o]);
+      if (!save()) { for (const [k, x] of added) data[k] = data[k].filter((y) => y !== x); status.textContent = "Impossible d'enregistrer : stockage plein ou bloqué."; return; }
+      closeSheet(); render("fade");
+      const n = added.length;
+      toast(`${n} élément${n > 1 ? "s" : ""} ajouté${n > 1 ? "s" : ""} depuis Claude`, false, { label: "Annuler", fn: () => {
+        for (const [k, x] of added) data[k] = data[k].filter((y) => y !== x);
+        save(); render("fade"); toast("Annulé");
+      } });
+    } })));
+  };
+  box.value = txt && txt.toUpperCase().includes(CLAUDE_TAG) ? txt : "";
+  openSheet(h("div", { class: "voice claude-imp" },
+    h("h2", { id: "sheet-title", text: "Ajouter depuis Claude" }),
+    status, box,
+    h("div", { class: "btns" },
+      h("button", { type: "button", class: "btn", text: "Coller", onclick: async () => { try { box.value = await navigator.clipboard.readText(); } catch (e) { status.textContent = "Le téléphone a refusé : appuie longuement dans la zone de texte, puis « Coller »."; return; } show(); } }),
+      h("button", { type: "button", class: "btn primary", text: "Lire", onclick: show })),
+    preview,
+    tip("info", "Comment ça marche", "Dans la conversation de ton projet Claude, dis ce que tu as fait (« j'ai vendu une veste 25 € sur Vinted »). Claude répond avec un bloc #MESCOMPTES. Copie sa réponse, puis touche « Coller depuis Claude » dans l'appli : tu vois chaque ligne avant de l'ajouter.")));
+  show();
+}
+
+// ---------- 5.4 : explorateur du graphique ----------
+// En grand, le graphique devient un vrai outil : périodes, doigt qui glisse sur la courbe, activités à cocher, chiffres clés et détail.
+let exState = { range: "30j", cum: false, hidden: new Set() };
+const EX_RANGES = [["7j", "7 j"], ["30j", "30 j"], ["3m", "3 mois"], ["12m", "12 mois"], ["tout", "Tout"]];
+function exBuckets(key, scopeOps) {
+  const now = new Date(), out = [], D = (y, m, d) => new Date(y, m, d);
+  if (key === "7j" || key === "30j") {
+    const n = key === "7j" ? 7 : 30;
+    for (let i = n - 1; i >= 0; i--) { const d = D(now.getFullYear(), now.getMonth(), now.getDate() - i), iso = isoOf(d); out.push({ from: iso, to: iso, short: String(d.getDate()), long: capFirst(longDay(iso)), unit: "jour" }); }
+  } else if (key === "3m") {
+    const mon = D(now.getFullYear(), now.getMonth(), now.getDate() - ((now.getDay() + 6) % 7));
+    for (let i = 12; i >= 0; i--) { const a = D(mon.getFullYear(), mon.getMonth(), mon.getDate() - 7 * i), b = D(a.getFullYear(), a.getMonth(), a.getDate() + 6);
+      out.push({ from: isoOf(a), to: isoOf(b), short: `${a.getDate()}/${a.getMonth() + 1}`, long: `Semaine du ${a.getDate()} ${MONTHS_LONG[a.getMonth()]}`, unit: "semaine" }); }
+  } else {
+    let n = 12;
+    if (key === "tout") { const first = scopeOps.reduce((m, o) => (o.date < m ? o.date : m), todayISO()), f = dateOf(first); n = Math.max(2, Math.min(60, (now.getFullYear() - f.getFullYear()) * 12 + now.getMonth() - f.getMonth() + 1)); }
+    for (let i = n - 1; i >= 0; i--) { const a = D(now.getFullYear(), now.getMonth() - i, 1), b = D(a.getFullYear(), a.getMonth() + 1, 0);
+      out.push({ from: isoOf(a), to: isoOf(b), short: MONTHS_SHORT_FR[a.getMonth()].replace(".", ""), long: capFirst(MONTHS_LONG[a.getMonth()]) + " " + a.getFullYear(), unit: "mois" }); }
+  }
+  return out;
+}
+// Courbe douce qui ne dépasse jamais les points (pas de faux creux ni de faux pics).
+function monoPath(pts) {
+  const n = pts.length;
+  if (!n) return "";
+  if (n === 1) return `M${pts[0][0]},${pts[0][1]}`;
+  const dx = [], m = [], t = [];
+  for (let i = 0; i < n - 1; i++) { dx[i] = pts[i + 1][0] - pts[i][0]; m[i] = (pts[i + 1][1] - pts[i][1]) / dx[i]; }
+  t[0] = m[0]; t[n - 1] = m[n - 2];
+  for (let i = 1; i < n - 1; i++) t[i] = m[i - 1] * m[i] <= 0 ? 0 : (m[i - 1] + m[i]) / 2;
+  for (let i = 0; i < n - 1; i++) {
+    if (m[i] === 0) { t[i] = 0; t[i + 1] = 0; continue; }
+    const a = t[i] / m[i], b = t[i + 1] / m[i], q = a * a + b * b;
+    if (q > 9) { const k = 3 / Math.sqrt(q); t[i] = k * a * m[i]; t[i + 1] = k * b * m[i]; }
+  }
+  let d = `M${pts[0][0].toFixed(1)},${pts[0][1].toFixed(1)}`;
+  for (let i = 0; i < n - 1; i++) {
+    const h3 = dx[i] / 3;
+    d += ` C${(pts[i][0] + h3).toFixed(1)},${(pts[i][1] + t[i] * h3).toFixed(1)} ${(pts[i + 1][0] - h3).toFixed(1)},${(pts[i + 1][1] - t[i + 1] * h3).toFixed(1)} ${pts[i + 1][0].toFixed(1)},${pts[i + 1][1].toFixed(1)}`;
+  }
+  return d;
+}
+function chartExplorer(scopeOps, parts, title) {
+  const root = h("div", { class: "ex" });
+  const secs = (parts || []).filter(Boolean);
+  let sel = null, animate = true;
+  const build = () => {
+    const B = exBuckets(exState.range, scopeOps);
+    const vis = secs.filter((x) => !exState.hidden.has(x.id));
+    const visIds = new Set(vis.map((x) => x.id));
+    const useOps = secs.length > 1 ? scopeOps.filter((o) => visIds.has(o.sectionId)) : scopeOps;
+    const per = B.map((b) => { const o = between(useOps, b.from, b.to); return { ops: o, v: pocketOf(o), t: totals(o) }; });
+    const lines = secs.length > 1 ? vis.map((sec) => ({ sec, vals: B.map((b, i) => pocketOf(per[i].ops.filter((o) => o.sectionId === sec.id))) })) : [];
+    const acc = (arr) => { let r = 0; return arr.map((v) => (r += v)); };
+    const tot = exState.cum ? acc(per.map((p) => p.v)) : per.map((p) => p.v);
+    const lineVals = lines.map((l) => (exState.cum ? acc(l.vals) : l.vals));
+    if (sel !== null && sel >= B.length) sel = null;
+    // ----- en-tête : la valeur touchée, sinon le total de la période -----
+    const sum = per.reduce((a, p) => a + p.v, 0);
+    const headVal = sel === null ? sum : exState.cum ? tot[sel] : per[sel].v;
+    const headLab = sel === null ? `Net sur ${EX_RANGES.find((r) => r[0] === exState.range)[1] === "Tout" ? "toute la période" : EX_RANGES.find((r) => r[0] === exState.range)[1].replace("j", "jours").replace("7 jours", "7 jours")}` : B[sel].long + (exState.cum ? " (cumulé)" : "");
+    const head = h("div", { class: "ex-head" },
+      h("p", { class: "ex-lab", text: headLab }),
+      h("p", { class: "ex-big num " + tone(headVal), text: arrowOf(headVal) + signed(headVal) }),
+      sel === null ? h("p", { class: "ex-sub num", text: `Revenus ${money(per.reduce((a, p) => a + p.t.rev, 0))}, dépenses ${money(per.reduce((a, p) => a + p.t.dep, 0))}, investi ${money(per.reduce((a, p) => a + p.t.inv, 0))}` })
+        : h("p", { class: "ex-sub num", text: `Revenus ${money(per[sel].t.rev)}, dépenses ${money(per[sel].t.dep)}, investi ${money(per[sel].t.inv)}` }));
+    // ----- contrôles -----
+    const seg = h("div", { class: "seg", role: "tablist", "aria-label": "Période du graphique" }, EX_RANGES.map(([k, l]) =>
+      h("button", { type: "button", role: "tab", "aria-selected": String(exState.range === k), text: l, onclick: () => { exState.range = k; sel = null; animate = true; build(); } })));
+    const mode = h("div", { class: "seg seg-sm", role: "group", "aria-label": "Mode" },
+      h("button", { type: "button", "aria-pressed": String(!exState.cum), text: "Par " + B[0].unit, onclick: () => { exState.cum = false; animate = true; build(); } }),
+      h("button", { type: "button", "aria-pressed": String(exState.cum), text: "Cumulé", onclick: () => { exState.cum = true; animate = true; build(); } }));
+    // ----- dessin -----
+    const W = Math.max(300, Math.min(root.clientWidth || window.innerWidth - 32, 1000)), H = window.innerWidth > window.innerHeight ? 220 : 260;
+    const pl = 6, pr = 46, pt = 14, pb = 26, n = B.length;
+    const allV = [0, ...tot, ...lineVals.flat()];
+    let lo = Math.min(...allV), hi = Math.max(...allV);
+    if (hi === lo) { hi += 1000; lo -= 1000; }
+    const padV = (hi - lo) * 0.1; hi += padV; lo -= lo < 0 ? padV : 0;
+    const X = (i) => pl + (n === 1 ? (W - pl - pr) / 2 : (i * (W - pl - pr)) / (n - 1));
+    const Y = (v) => pt + ((hi - v) * (H - pt - pb)) / (hi - lo);
+    const y0 = Y(0), id = "ex" + uid().slice(0, 6);
+    const pts = tot.map((v, i) => [X(i), Y(v)]), d = monoPath(pts);
+    const area = d + ` L${X(n - 1).toFixed(1)},${y0.toFixed(1)} L${X(0).toFixed(1)},${y0.toFixed(1)} Z`;
+    const svg = s("svg", { class: "ex-svg" + (animate && !REDUCED ? " anim" : ""), viewBox: `0 0 ${W} ${H}`, width: String(W), height: String(H), role: "img", "aria-label": `Courbe du net, ${headLab}` },
+      s("defs", null,
+        s("linearGradient", { id: id + "g", x1: "0", y1: "0", x2: "0", y2: "1" }, s("stop", { offset: "0", "stop-color": "#0E8A42", "stop-opacity": ".28" }), s("stop", { offset: "1", "stop-color": "#0E8A42", "stop-opacity": "0" })),
+        s("linearGradient", { id: id + "r", x1: "0", y1: "1", x2: "0", y2: "0" }, s("stop", { offset: "0", "stop-color": "#E0201B", "stop-opacity": ".26" }), s("stop", { offset: "1", "stop-color": "#E0201B", "stop-opacity": "0" })),
+        s("clipPath", { id: id + "a" }, s("rect", { x: 0, y: 0, width: W, height: Math.max(0, y0) })),
+        s("clipPath", { id: id + "b" }, s("rect", { x: 0, y: y0, width: W, height: Math.max(0, H - y0) }))));
+    for (const f of [0.25, 0.5, 0.75]) {
+      const v = hi - (hi - lo) * f, yy = Y(v);
+      svg.append(s("line", { x1: pl, x2: W - pr, y1: yy, y2: yy, class: "ex-grid" }), s("text", { x: W - pr + 6, y: yy + 4, class: "ex-yl" }, compact(Math.round(v))));
+    }
+    svg.append(s("line", { x1: pl, x2: W - pr, y1: y0, y2: y0, class: "ex-zero" }), s("text", { x: W - pr + 6, y: y0 + 4, class: "ex-yl" }, "0"));
+    svg.append(s("path", { d: area, fill: `url(#${id}g)`, "clip-path": `url(#${id}a)`, class: "ex-area" }), s("path", { d: area, fill: `url(#${id}r)`, "clip-path": `url(#${id}b)`, class: "ex-area" }));
+    lines.forEach((l, k) => svg.append(s("path", { d: monoPath(lineVals[k].map((v, i) => [X(i), Y(v)])), class: "ex-line", stroke: l.sec.color, pathLength: "1" })));
+    svg.append(s("path", { d, class: "ex-tot gain-s", "clip-path": `url(#${id}a)`, pathLength: "1" }), s("path", { d, class: "ex-tot loss-s", "clip-path": `url(#${id}b)`, pathLength: "1" }));
+    const step = Math.max(1, Math.ceil(n / 6));
+    B.forEach((b, i) => { if (i % step === 0 || i === n - 1) { if (i !== n - 1 && n - 1 - i < step * 0.6) return; svg.append(s("text", { x: X(i), y: H - 6, class: "ex-xl", "text-anchor": i === 0 ? "start" : i === n - 1 ? "end" : "middle" }, b.short)); } });
+    const cross = s("line", { class: "ex-cross", y1: pt - 4, y2: H - pb, x1: -10, x2: -10 }), dot = s("circle", { class: "ex-dot", r: 5.5, cx: -20, cy: -20 });
+    svg.append(cross, dot);
+    const place = (i) => { cross.setAttribute("x1", X(i)); cross.setAttribute("x2", X(i)); dot.setAttribute("cx", X(i)); dot.setAttribute("cy", Y(tot[i])); dot.setAttribute("class", "ex-dot " + (tot[i] < 0 ? "neg" : "pos")); };
+    if (sel !== null) place(sel);
+    // Le doigt glisse sur la courbe : la valeur suit, comme dans Bourse sur l'iPhone.
+    const idxAt = (clientX) => { const r = svg.getBoundingClientRect(), x = ((clientX - r.left) / r.width) * W; return Math.max(0, Math.min(n - 1, Math.round(((x - pl) / (W - pl - pr)) * (n - 1)))); };
+    let dragging = false, lastI = -1;
+    const scrub = (e) => { const i = idxAt(e.clientX); if (i === lastI) return; lastI = i; sel = i; place(i);
+      head.querySelector(".ex-lab").textContent = B[i].long + (exState.cum ? " (cumulé)" : "");
+      const v = exState.cum ? tot[i] : per[i].v, big = head.querySelector(".ex-big"); big.textContent = arrowOf(v) + signed(v); big.className = "ex-big num " + tone(v);
+      head.querySelector(".ex-sub").textContent = `Revenus ${money(per[i].t.rev)}, dépenses ${money(per[i].t.dep)}, investi ${money(per[i].t.inv)}`; };
+    svg.addEventListener("pointerdown", (e) => { dragging = true; lastI = -1; try { svg.setPointerCapture(e.pointerId); } catch (x) {} scrub(e); });
+    svg.addEventListener("pointermove", (e) => { if (dragging) scrub(e); });
+    const end = () => { if (!dragging) return; dragging = false; animate = false; build(); };
+    svg.addEventListener("pointerup", end); svg.addEventListener("pointercancel", end);
+    // ----- activités à afficher -----
+    const chips = secs.length > 1 ? h("div", { class: "ex-chips", role: "group", "aria-label": "Activités prises en compte" }, secs.map((sec) => {
+      const on = !exState.hidden.has(sec.id);
+      const b = h("button", { type: "button", class: "ex-chip", "aria-pressed": String(on), onclick: () => {
+        if (on && vis.length === 1) { toast("Garde au moins une activité"); return; }
+        if (on) exState.hidden.add(sec.id); else exState.hidden.delete(sec.id); animate = true; build(); } }, secDot(sec), h("span", { text: sec.name }));
+      return b;
+    })) : null;
+    // ----- chiffres clés -----
+    const vals = per.map((p) => p.v), nz = vals.filter((v, i) => per[i].ops.length);
+    const best = vals.reduce((bi, v, i) => (v > vals[bi] ? i : bi), 0), worst = vals.reduce((bi, v, i) => (v < vals[bi] ? i : bi), 0);
+    const half = Math.floor(n / 2), first = vals.slice(0, half).reduce((a, v) => a + v, 0), second = vals.slice(n - half).reduce((a, v) => a + v, 0);
+    const trend = first ? Math.round(((second - first) / Math.abs(first)) * 100) : null;
+    const unit = B[0].unit, unitP = unit === "mois" ? "mois" : unit + "s";
+    const stat = (lab, v, cls, sub) => h("div", { class: "ex-stat" }, h("span", { class: "ex-sl", text: lab }), h("strong", { class: "num " + (cls || ""), text: v }), sub ? h("span", { class: "ex-ss", text: sub }) : null);
+    const stats = h("div", { class: "ex-stats" },
+      stat("Moyenne par " + unit, signed(Math.round(sum / n)), tone(sum)),
+      stat(`${capFirst(unitP)} positifs`, `${vals.filter((v) => v > 0).length} sur ${n}`, ""),
+      stat("Meilleur " + unit, nz.length ? signed(vals[best]) : "—", nz.length ? tone(vals[best]) : "", nz.length ? B[best].long : ""),
+      stat("Pire " + unit, nz.length ? signed(vals[worst]) : "—", nz.length ? tone(vals[worst]) : "", nz.length ? B[worst].long : ""),
+      stat("Tendance", trend === null ? "—" : (trend > 0 ? "▲ +" : trend < 0 ? "▼ " : "") + trend + " %", trend === null ? "" : tone(trend), "2e moitié vs 1re"),
+      stat("Total", signed(sum), tone(sum)));
+    // ----- détail du point touché -----
+    let detail = null;
+    if (sel !== null) {
+      const p = per[sel];
+      const bySec = secs.map((sec) => ({ sec, v: pocketOf(p.ops.filter((o) => o.sectionId === sec.id)), n: p.ops.filter((o) => o.sectionId === sec.id).length })).filter((x) => x.n);
+      const top = [...p.ops].sort((a, b) => b.cents - a.cents).slice(0, 12);
+      detail = h("section", { class: "ex-detail" },
+        h("div", { class: "card-head" }, h("h3", { text: B[sel].long }), h("button", { type: "button", class: "link small", text: "Effacer", onclick: () => { sel = null; animate = false; build(); } })),
+        !p.ops.length ? h("p", { class: "muted small", text: "Aucune opération." }) : null,
+        bySec.length > 1 ? h("div", { class: "ex-by" }, bySec.map((x) => h("div", { class: "ex-byrow" }, secDot(x.sec), h("span", { text: x.sec.name }), h("strong", { class: "num " + tone(x.v), text: signed(x.v) })))) : null,
+        top.length ? h("div", { class: "group flat" }, top.map((o) => { const v = netOf(o); return h("button", { type: "button", class: "row", onclick: () => opSheet(o) },
+          sectionById(o.sectionId) ? secDot(sectionById(o.sectionId)) : null,
+          h("span", { class: "main" }, h("span", { class: "name", text: o.label || TYPE_LABEL[o.type] }), h("span", { class: "sub", text: niceDate(o.date) })),
+          h("span", { class: "amt num " + (o.type === "inv" ? "" : tone(v)), text: signed(v) })); })) : null);
+    }
+    root.replaceChildren(
+      h("div", { class: "ex-top" }, h("h2", { id: "sheet-title", text: title || "Ton net" })),
+      head, seg, h("div", { class: "ex-plot" }, svg), h("div", { class: "ex-row" }, mode, h("span", { class: "muted small", text: "Glisse le doigt sur la courbe" })),
+      chips, stats, detail,
+      tip("info", "Comment lire", "Le net, c'est ce qui reste pour toi : revenus − dépenses − investi − URSSAF. Vert au-dessus de zéro, rouge en dessous. « Cumulé » additionne les périodes : tu vois ton argent monter ou baisser au fil du temps."));
+    animate = false;
+  };
+  openSheet(root, "full-sheet ex-sheet");
+  build();
+  const onResize = () => { if (!root.isConnected || !sheet.open) { window.removeEventListener("resize", onResize); return; } build(); };
+  window.addEventListener("resize", onResize);
+}
+
+// ---------- 5.4 : « À faire » regroupe les rappels du Dashboard ----------
+function todoCard() {
+  const rows = [];
+  const row = (cls, text, label, fn, extra) => h("div", { class: "todo-row " + cls }, h("span", { class: "todo-dot", "aria-hidden": "true" }), h("span", { class: "todo-txt", text }),
+    extra || null, h("button", { type: "button", class: "btn small-btn", text: label, onclick: fn }));
+  const n = data.pending.length;
+  if (n) { const late = data.pending.filter((p) => p.expected < todayISO()).length;
+    rows.push(row(late ? "is-late" : "", `${n} paiement${n > 1 ? "s" : ""} à clarifier${late ? `, dont ${late} en retard` : ""}`, "Voir", () => pendingSheet(null))); }
+  if (data.ops.length >= 5) { const d = daysSince(data.lastExport); if (d === null || d >= 7) rows.push(row("", d === null ? "Aucune sauvegarde dans iCloud" : `Dernière sauvegarde il y a ${d} jours`, "Sauvegarder", exportData)); }
+  if (!lockCfg() && data.ops.length) { const later = data.settings.lockLater;
+    if (!(later && daysSince(later) !== null && daysSince(later) < 7)) { const r = row("lock-invite", "Protège tes comptes avec Face ID", "Activer", pinSetup,
+      h("button", { type: "button", class: "link small todo-later", text: "Plus tard", onclick: () => { data.settings.lockLater = todayISO(); save(); render(null); } })); rows.push(r); } }
+  if (!rows.length) return null;
+  return h("section", { class: "card todo", "aria-label": "À faire" }, h("div", { class: "card-head" }, h("h2", { text: "À faire" }), h("span", { class: "todo-n num", text: String(rows.length) })), rows);
 }
 
 // ---------- Sauvegarde ----------
@@ -1483,7 +1905,7 @@ function paySelect(value) {
 }
 
 // ---------- Récurrent : abonnements, loyer, salaire… ----------
-const monthlyEq = (r) => (r.freq === "week" ? Math.round((r.cents * 52) / 12) : r.freq === "year" ? Math.round(r.cents / 12) : r.cents);
+const monthlyEq = (r) => (r.freq === "days" ? Math.round((r.cents * 30.44) / Math.max(1, r.every || 30)) : r.freq === "week" ? Math.round((r.cents * 52) / 12) : r.freq === "year" ? Math.round(r.cents / 12) : r.cents);
 function recurringSheet(r, presetSec) {
   const editing = !!r;
   const err = h("p", { class: "err", role: "alert" });
@@ -1497,6 +1919,10 @@ function recurringSheet(r, presetSec) {
   select.value = sid;
   const freq = h("select", { "aria-label": "Fréquence" }, Object.entries(FREQS).map(([k, l]) => h("option", { value: k, text: l })));
   freq.value = r ? r.freq : "month";
+  const every = h("input", { class: "every-in num", type: "number", inputmode: "numeric", min: "1", max: "365", value: String(r && r.every ? r.every : 28), "aria-label": "Nombre de jours entre deux échéances" });
+  const everyWrap = h("div", { class: "field every", hidden: freq.value !== "days" }, h("span", { text: "Tous les combien de jours ?" }), h("div", { class: "every-row" }, every, h("span", { text: "jours" })),
+    h("div", { class: "every-quick" }, [7, 14, 28, 30].map((nb) => h("button", { type: "button", class: "chip", text: nb + " j", onclick: () => { every.value = String(nb); } }))));
+  freq.addEventListener("change", () => { everyWrap.hidden = freq.value !== "days"; });
   const next = h("input", { type: "date", value: r ? r.next : todayISO(), max: "2100-12-31", min: "2000-01-01" });
   const label = h("input", { maxlength: "80", autocomplete: "off", placeholder: "Ex. Loyer, Netflix, forfait mobile", value: r ? r.label : "" });
   const paused = h("input", { type: "checkbox", checked: r ? r.paused : false });
@@ -1509,6 +1935,7 @@ function recurringSheet(r, presetSec) {
     h("label", { class: "field" }, h("span", { text: "Activité" }), select),
     h("label", { class: "field" }, h("span", { text: "Description (facultatif)" }), label),
     h("label", { class: "field" }, h("span", { text: "Fréquence" }), freq),
+    everyWrap,
     h("label", { class: "field" }, h("span", { text: editing ? "Prochaine échéance" : "Première échéance" }), next),
     needWrap,
     editing ? h("label", { class: "check" }, paused, h("span", { text: "Mettre en pause" })) : null,
@@ -1522,9 +1949,11 @@ function recurringSheet(r, presetSec) {
     const c = parseAmount(amount.value);
     if (c === null) { err.textContent = "Indique un montant supérieur à 0."; amount.focus(); return; }
     if (!isDate(next.value)) { err.textContent = "Choisis une date d'échéance."; return; }
+    const ev = Math.round(Number(every.value));
+    if (freq.value === "days" && !(ev >= 1 && ev <= 365)) { err.textContent = "Indique un nombre de jours entre 1 et 365."; every.focus(); return; }
     const checked = form.querySelector("input[type=radio]:checked");
     const fields = { sectionId: select.value, type: checked && TYPE_KEYS.includes(checked.value) ? checked.value : "dep", cents: c,
-      freq: Object.keys(FREQS).includes(freq.value) ? freq.value : "month", next: next.value, day: Number(next.value.slice(8)), label: label.value.trim().slice(0, 80), paused: paused.checked };
+      freq: Object.keys(FREQS).includes(freq.value) ? freq.value : "month", next: next.value, day: Number(next.value.slice(8)), every: freq.value === "days" ? ev : 0, label: label.value.trim().slice(0, 80), paused: paused.checked };
     fields.need = fields.type !== "rev" && needBox.checked;
     if (!sectionById(fields.sectionId)) return;
     if (editing) Object.assign(r, fields); else data.recurring.push({ id: uid(), ...fields });
@@ -2057,7 +2486,8 @@ function voiceSheet() {
   openSheet(h("div", { class: "voice" },
     h("h2", { id: "sheet-title", text: "Dis-moi ce que tu as fait" }),
     mic, status, box,
-    h("div", { class: "btns" }, h("button", { type: "button", class: "btn primary", text: "Comprendre", onclick: () => { stop(); understand(); } })),
+    h("div", { class: "btns" }, h("button", { type: "button", class: "btn primary", text: "Comprendre", onclick: () => { stop(); understand(); } }),
+      h("button", { type: "button", class: "btn claude-btn", onclick: () => { stop(); claudeImport(); } }, ic("claude", 18), h("span", { text: "Coller depuis Claude" }))),
     preview,
     tip("info", "Exemples", "« J'ai fait 45 € sur Uber hier. » « Vendu une veste 25 euros sur Vinted, achetée 8 €. » « Plein d'essence 60 euros. » « Rendez-vous chez le comptable lundi à 14h30. » « Crée une activité Sneakers, j'achète pour revendre, pas d'URSSAF, couleur or. » La dictée passe par le service vocal d'Apple ; le texte n'est enregistré que dans l'appli.")));
   sheet.addEventListener("close", stop, { once: true });
@@ -2260,8 +2690,11 @@ function activitiesTable(scopeOps) {
   const cell = (label, v, cls) => h("span", { class: "at-cell" }, h("span", { class: "at-lab", text: label }), h("span", { class: "at-val num " + (cls || ""), text: v }));
   const out = (c) => (c ? "−" + money(c) : money(0));
   const T = { rev: 0, dep: 0, inv: 0, urs: 0 };
+  // Activités sans mouvement sur la période : une seule ligne, sauf les principales et les épinglées.
+  const moving = new Set([...ops.map((o) => o.sectionId), ...secs.filter((x) => x.premium || x.pinned).map((x) => x.id)]);
+  const idle = secs.filter((x) => !moving.has(x.id));
   for (const [k, title] of KIND_GROUPS) {
-    const list = secs.filter((x) => x.kind === k);
+    const list = secs.filter((x) => x.kind === k && moving.has(x.id));
     if (!list.length) continue;
     card.append(h("h3", { class: "at-group", text: title }));
     for (const sec of list) {
@@ -2279,6 +2712,8 @@ function activitiesTable(scopeOps) {
       card.append(row);
     }
   }
+  if (idle.length) card.append(h("p", { class: "at-idle" }, h("span", { class: "at-idle-lab", text: "Sans mouvement : " }),
+    idle.map((sec, i) => [activityButton(sec, "at-idle-link", [secDot(sec), h("span", { text: sec.name })], "from-right"), i < idle.length - 1 ? ", " : ""]).flat()));
   const net = T.rev - T.dep - T.inv - T.urs;
   card.append(h("div", { class: "at-row at-total" },
     h("span", { class: "at-head" }, h("span", { class: "at-name", text: "Total" }),
@@ -2353,8 +2788,9 @@ let menuActsOpen = false;
 function openMenu() {
   if (!menu.open) menuActsOpen = false; // à chaque ouverture, les activités sont repliées
   const r = currentRoute();
-  const link = (href, label, current, extra, cls) => h("a", { href, class: "m-item" + (cls ? " " + cls : ""),
-    "aria-current": current ? "page" : null, onclick: () => { navDir = "fade"; menu.close(); } }, extra || null, h("span", { text: label }));
+  const meta = menuMeta();
+  const link = (href, label, current, extra, cls, m) => h("a", { href, class: "m-item" + (cls ? " " + cls : ""),
+    "aria-current": current ? "page" : null, onclick: () => { navDir = "fade"; menu.close(); } }, extra || null, h("span", { class: "m-label", text: label }), m ? h("span", { class: "m-meta num", text: m }) : null);
   const acts = liveSecs().map((sec) => {
     const b = activityButton(sec, "m-item m-sub", [secDot(sec), h("span", { text: sec.name }), sec.pinned ? pinIcon() : null], "fade");
     if (r.page === "act" && r.sec.id === sec.id) b.setAttribute("aria-current", "page");
@@ -2370,7 +2806,7 @@ function openMenu() {
     if (menuActsOpen && !REDUCED) { subs.classList.remove("open-anim"); void subs.offsetWidth; subs.classList.add("open-anim"); }
   };
   chev.addEventListener("click", toggle);
-  const actLink = link("#/activites", "Activités", r.page === "activites");
+  const actLink = link("#/activites", "Activités", r.page === "activites", ic("acts"), null, meta.acts);
   longPress(actLink, toggle);
   const pend = data.pending.length;
   const taxed = data.sections.some(everTaxed);
@@ -2378,28 +2814,29 @@ function openMenu() {
     h("div", { class: "drawer-head" },
       h("span", { class: "drawer-title", text: "Mes comptes" }),
       h("button", { type: "button", class: "round", "aria-label": "Fermer le menu", text: "✕", onclick: () => menu.close() })),
-    h("div", { class: "m-group", role: "group", "aria-label": "Mes chiffres" },
-      dashLink(r.page === "dash"),
+    h("button", { type: "button", class: "m-search", onclick: () => { menu.close(); searchSheet(); } }, ic("search", 18), h("span", { text: "Rechercher" })),
+    dashLink(r.page === "dash"),
+    h("div", { class: "m-group", role: "group", "aria-label": "Mon argent" },
       h("div", { class: "m-row" }, actLink, chev),
       subs,
-      link("#/recurrent", "Récurrent", r.page === "recurrent"),
-      link("#/depenses", "Dépenses du quotidien", r.page === "depenses"),
-      link("#/cagnotte", "Cagnotte", r.page === "cagnotte")),
+      link("#/depenses", "Dépenses du quotidien", r.page === "depenses", ic("daily"), null, meta.daily),
+      link("#/recurrent", "Récurrent", r.page === "recurrent", ic("rec"), null, meta.rec),
+      link("#/cagnotte", "Cagnotte", r.page === "cagnotte", ic("jar"), null, meta.jar),
+      link("#/objectifs", "Objectifs", r.page === "objectifs", ic("goal"), null, meta.goal)),
     h("div", { class: "m-group", role: "group", "aria-label": "Organisation" },
-      link("#/calendrier", "Calendrier et agenda", r.page === "calendrier"),
-      link("#/notes", "Notes", r.page === "notes"),
-      link("#/objectifs", "Objectifs", r.page === "objectifs")),
+      link("#/calendrier", "Calendrier et agenda", r.page === "calendrier", ic("cal"), null, meta.cal),
+      link("#/notes", "Notes", r.page === "notes", ic("note"), null, meta.note)),
     h("div", { class: "m-group m-duo", role: "group", "aria-label": "Analyse et conseil" },
       link("#/analyse", "Analyse", r.page === "analyse", h("span", { class: "m-ico", "aria-hidden": "true", text: "✦" }), "m-analyse"),
       link("#/conseils", "Conseils", r.page === "conseils", chatIcon(), "m-advisor")),
-    taxed ? h("div", { class: "m-group", role: "group", "aria-label": "Cotisations" }, link("#/urssaf", "URSSAF", r.page === "urssaf")) : null,
+    taxed ? h("div", { class: "m-group", role: "group", "aria-label": "Cotisations" }, link("#/urssaf", "URSSAF", r.page === "urssaf", ic("bank"), null, meta.urssaf)) : null,
     h("div", { class: "drawer-foot" },
       h("div", { class: "m-foot-row" },
-        link("#/sauvegarde", "Réglages", r.page === "sauvegarde", null, "m-small"),
+        h("a", { href: "#/sauvegarde", class: "m-pill", "aria-current": r.page === "sauvegarde" ? "page" : null, onclick: () => { navDir = "fade"; menu.close(); } }, ic("gear", 18), h("span", { text: "Réglages" })),
         trashButton(),
         h("button", { type: "button", class: "btn primary m-new", text: "+ Opération",
           onclick: () => { menu.close(); opSheet(null, r.page === "act" ? r.sec.id : null); } })),
-      h("p", { class: "m-version", text: "Version " + VERSION + (pend ? `, ${pend} opération${pend > 1 ? "s" : ""} à clarifier` : "") }))));
+      h("p", { class: "m-version", text: "Version " + VERSION + (pend ? `, ${pend} paiement${pend > 1 ? "s" : ""} à clarifier` : "") }))));
   if (!menu.open) menu.showModal();
 }
 menu.addEventListener("close", () => { menu.classList.remove("drag"); menu.style.transform = ""; menu.style.transition = ""; });
@@ -3061,7 +3498,7 @@ function agendaBlock() {
     strip,
     h("p", { class: "ag-date", text: capFirst(longDay(sel)) }),
     h("div", { class: "ag-list" }, list.length || recs.length ? [...list.map((e) => evRow(e, false)), ...recs.map((r) => h("button", { type: "button", class: "ag-ev ag-rec", onclick: () => recurringSheet(r) },
-      h("span", { class: "ag-time num" }, h("strong", { text: "Récurrent" }), h("span", { text: FREQS[r.freq].replace("Chaque ", "") })),
+      h("span", { class: "ag-time num" }, h("strong", { text: "Récurrent" }), h("span", { text: freqText(r).replace("Chaque ", "").replace("Tous les ", "") })),
       h("span", { class: "ag-body" }, h("span", { class: "ag-title", text: recName(r) }), h("span", { class: "ag-place num " + (r.type === "rev" ? "gain" : "loss"), text: recSigned(r) }))))]
       : [h("p", { class: "ag-empty", text: "Rien de prévu ce jour-là." })]),
     h("button", { type: "button", class: "btn primary ag-add", text: "+ Rendez-vous", onclick: () => eventSheet(null, sel) }),
@@ -3491,7 +3928,7 @@ function recurringView() {
     return h("button", { type: "button", class: "row" + (r.paused ? " paused" : ""), onclick: () => recurringSheet(r) },
       sec ? secDot(sec) : null,
       h("span", { class: "main" }, h("span", { class: "name" }, r.need ? h("span", { class: "tag tag-need", text: "Obligatoire" }) : null, recName(r)),
-        h("span", { class: "sub", text: r.paused ? "En pause" : `${FREQS[r.freq]}, prochaine le ${niceDate(r.next)}` })),
+        h("span", { class: "sub", text: r.paused ? "En pause" : `${freqText(r)}, prochaine le ${niceDate(r.next)}` })),
       h("span", { class: "amt num " + (r.type === "inv" ? "inv-amt" : tone(sign)), text: signed(sign) }));
   })));
   view.push(h("button", { class: "add-act", type: "button", text: "Ajouter une opération récurrente", onclick: () => recurringSheet(null, recFilter === "all" ? null : recFilter) }));
@@ -3516,7 +3953,9 @@ function expandIcon() {
     s("path", { d: "M12 3h5v5M8 17H3v-5M17 3l-6 6M3 17l6-6", fill: "none", stroke: "currentColor", "stroke-width": "1.8", "stroke-linecap": "round", "stroke-linejoin": "round" }));
 }
 function chartFull(scopeOps, parts) {
-  openSheet(h("div", { class: "chart-full" }, lineChart(scopeOps, parts, null, true)), "full-sheet");
+  const r = currentRoute();
+  const ps = parts || (r.page === "act" ? [r.sec] : []);
+  chartExplorer(scopeOps, ps, r.page === "act" ? r.sec.name : "Ton net");
 }
 
 // ---------- Gestion : un seul calcul, utilisé par le dashboard et la cagnotte ----------
