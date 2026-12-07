@@ -5,8 +5,11 @@
 // - le texte saisi n'est jamais injecté en HTML (on crée les éléments un par un, jamais innerHTML) ;
 // - tout ce qui est chargé (stockage ou import) est revérifié champ par champ.
 
-const VERSION = "5.4";
+const VERSION = "5.5";
 const KEY = "monAppli.data";
+// Chiffrement (5.5) : données chiffrées dans ENC_KEY, réglages du coffre dans ENC_CFG.
+const ENC_KEY = "monAppli.enc", ENC_CFG = "monAppli.encfg";
+let dek = null, encLocked = false;
 const MAX_IMPORT_BYTES = 5 * 1024 * 1024;
 const MAX_CENTS = 10000000000; // 100 millions d'euros
 const TYPE_KEYS = ["rev", "dep", "inv"];
@@ -184,7 +187,7 @@ function clean(obj) {
       const c = okCents(o.cents);
       if (c === null) continue;
       d.pending.push({ id: okId(o.id) ? o.id : uid(), sectionId: o.sectionId, type: o.type, cents: c, date: o.date,
-        expected: isDate(o.expected) ? o.expected : o.date, label: str(o.label, 80).trim(), pay: payOk(o.pay), need: o.need === true && o.type !== "rev" });
+        expected: isDate(o.expected) ? o.expected : o.date, label: str(o.label, 80).trim(), pay: payOk(o.pay), need: o.need === true && o.type !== "rev", rec: okId(o.rec) ? o.rec : "" });
     }
   }
   if (Array.isArray(obj.recurring)) {
@@ -273,6 +276,11 @@ function load() {
 let saveOk = true;
 function save() {
   if (loadBroken) { saveOk = false; return false; }
+  if (encCfg()) {
+    if (encLocked || !dek) { saveOk = false; return false; }
+    queueEncWrite(); saveOk = true; dataVer++; scheduleCopy();
+    return true;
+  }
   try { localStorage.setItem(KEY, JSON.stringify(data)); saveOk = true; dataVer++; scheduleCopy(); }
   catch (e) { saveOk = false; }
   return saveOk;
@@ -280,6 +288,7 @@ function save() {
 if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
 
 let data = load();
+encLocked = !!encCfg();
 
 // ---------- Opérations récurrentes ----------
 function addPeriod(iso, freq, day, every) {
@@ -298,7 +307,9 @@ function applyRecurring() {
     if (r.paused || !data.sections.some((x) => x.id === r.sectionId && !x.archived)) continue;
     let guard = 0;
     while (r.next <= today && guard++ < 400) {
-      data.ops.push({ id: uid(), sectionId: r.sectionId, type: r.type, cents: r.cents, date: r.next, label: r.label, pay: "", rec: r.id, need: !!r.need });
+      // Un revenu récurrent arrive « en attente » : il ne compte qu'une fois que tu confirmes l'avoir reçu.
+      if (r.type === "rev") data.pending.push({ id: uid(), sectionId: r.sectionId, type: "rev", cents: r.cents, date: r.next, expected: r.next, label: r.label || recName(r), pay: "", need: false, rec: r.id });
+      else data.ops.push({ id: uid(), sectionId: r.sectionId, type: r.type, cents: r.cents, date: r.next, label: r.label, pay: "", rec: r.id, need: !!r.need });
       r.next = addPeriod(r.next, r.freq, r.day, r.every);
       added++;
     }
@@ -649,7 +660,7 @@ function pageHeader(title, right, dotSec, cls) {
 function fab(sectionId) {
   return h("div", { class: "fab-zone" },
     h("button", { class: "fab", type: "button", text: "+ Opération", onclick: () => opSheet(null, sectionId) }),
-    h("button", { class: "voice-ball", type: "button", "aria-label": "Parler à l'appli", onclick: voiceSheet }, micIcon(26)));
+    h("button", { class: "voice-ball", type: "button", "aria-label": "Parler à l'appli", onclick: openVoice }, micIcon(26)));
 }
 function archBtn() {
   const n = archivedSecs().length;
@@ -690,7 +701,7 @@ const swipePage = () => { const r = currentRoute(); return r.page === "dash" || 
 // ---------- Tableau de bord ----------
 function dashView() {
   const view = [...pageHeader("Dashboard", null, null, "top-dash"), pager(null)];
-  if (data.sections.length === 0) { view.push(firstActivityCard(), h("div", { class: "fab-zone" }, h("button", { class: "voice-ball", type: "button", "aria-label": "Parler à l'appli", onclick: voiceSheet }, micIcon(26)))); return view; }
+  if (data.sections.length === 0) { view.push(firstActivityCard(), h("div", { class: "fab-zone" }, h("button", { class: "voice-ball", type: "button", "aria-label": "Parler à l'appli", onclick: openVoice }, micIcon(26)))); return view; }
   // Le principal d'abord : le résultat, la courbe, puis le détail par activité et la répartition.
   const [hero, tl] = heroBlock(data.ops);
   view.push(periodControl(), hero, lineChart(data.ops, liveSecs()), tl, todoCard(), activitiesTable(data.ops), repartitionBlock(data.ops));
@@ -1127,16 +1138,24 @@ function conseilsView() {
 }
 function aiCard() {
   const msg = h("p", { class: "saved", "aria-live": "polite" });
+  const legacy = () => {
+    const p = navigator.clipboard ? navigator.clipboard.writeText(advisorPayload()) : Promise.reject();
+    window.open(CONSEILLER_URL, "_blank", "noopener");
+    p.then(() => { msg.textContent = "Données copiées. Dans le conseiller, ouvre « Mes données » et colle-les."; }, () => { msg.textContent = "La copie a été refusée par le téléphone. Réessaie."; });
+  };
+  if (aiCfg()) return h("section", { class: "card an ask" },
+    h("div", { class: "card-head" }, h("h2", { text: "Ton assistant IA" })),
+    h("p", { text: "Il connaît tes chiffres, tes notes et ton agenda. Pose ta question à l'écrit ou à la voix." }),
+    h("div", { class: "btns" },
+      h("button", { class: "btn primary", type: "button", text: "Fais-moi un bilan complet", onclick: () => assistantSheet("Fais-moi un bilan complet de ma situation, comme un expert-comptable : ce qui va, ce qui ne va pas, et les 3 actions prioritaires.") }),
+      h("button", { class: "btn", type: "button", text: "Poser une question", onclick: () => assistantSheet() })));
   return h("section", { class: "card an ask" },
     h("div", { class: "card-head" }, h("h2", { text: "Aller plus loin avec l'IA" })),
-    h("p", { text: "Ton conseiller Claude répond à tes questions avec tes vrais chiffres, tes notes et ton agenda. Pose-lui une question précise : « Je fais quoi de mes 300 € ce mois-ci ? »" }),
-    h("div", { class: "btns" }, h("button", { class: "btn claude-btn", type: "button", onclick: () => claudeImport() }, ic("claude", 18), h("span", { text: "Coller depuis Claude" })),
-      h("button", { class: "btn primary", type: "button", text: "Envoyer mes données à l'IA", onclick: () => {
-      // Copie et ouverture dans le même geste : l'iPhone l'autorise.
-      const p = navigator.clipboard ? navigator.clipboard.writeText(advisorPayload()) : Promise.reject();
-      window.open(CONSEILLER_URL, "_blank", "noopener");
-      p.then(() => { msg.textContent = "Données copiées. Dans le conseiller, ouvre « Mes données » et colle-les."; }, () => { msg.textContent = "La copie a été refusée par le téléphone. Réessaie."; });
-    } })),
+    h("p", { text: "Active l'assistant intégré : tu lui parles dans l'appli, il enregistre et te conseille, sans copier-coller." }),
+    h("div", { class: "btns" },
+      h("button", { class: "btn primary", type: "button", text: "Activer l'assistant", onclick: aiSetupSheet }),
+      h("button", { class: "btn claude-btn", type: "button", onclick: () => claudeImport() }, ic("claude", 18), h("span", { text: "Coller depuis Claude" })),
+      h("button", { class: "btn", type: "button", text: "Conseiller sans clé (copier mes données)", onclick: legacy })),
     msg);
 }
 // Résumé sur le dashboard : les deux conseils les plus importants.
@@ -1412,73 +1431,6 @@ async function claudeImport() {
   try { if (navigator.clipboard && navigator.clipboard.readText) txt = await navigator.clipboard.readText(); } catch (e) { txt = ""; }
   claudeSheet(txt);
 }
-function claudeSheet(txt) {
-  const box = h("textarea", { class: "voice-text", rows: "4", maxlength: "20000", placeholder: "Colle ici la réponse de Claude (elle contient #MESCOMPTES).", "aria-label": "Réponse de Claude" });
-  const status = h("p", { class: "voice-status", "aria-live": "polite" });
-  const preview = h("div", { class: "voice-preview" });
-  const show = () => {
-    preview.replaceChildren();
-    const p = parseClaude(box.value);
-    if (!p) { status.textContent = box.value.trim() ? "Je ne trouve pas de bloc #MESCOMPTES dans ce texte. Demande à Claude de te le donner." : "Copie la réponse de Claude, puis touche « Lire ». Rien n'est ajouté sans ton accord."; return; }
-    if (!p.items.length) { status.textContent = "Le bloc est vide ou illisible."; }
-    else status.textContent = `${p.items.length} élément${p.items.length > 1 ? "s" : ""} trouvé${p.items.length > 1 ? "s" : ""}. Vérifie, puis ajoute.`;
-    const rows = p.items.map((it) => {
-      const cb = h("input", { type: "checkbox", checked: true, "aria-label": "Garder cette ligne" });
-      let sel = null;
-      const needSec = (it.kind === "op" || it.kind === "pend" || it.kind === "rec" || (it.kind === "note" && !it.general));
-      if (needSec) {
-        sel = h("select", { class: "vp-sel", "aria-label": "Activité" }, liveSecs().map((x) => h("option", { value: x.id, text: x.name })));
-        if (it.sec) sel.value = it.sec.id; else { sel.prepend(h("option", { value: "", text: `Choisis l'activité${it.secName ? " (« " + it.secName + " » inconnue)" : ""}` })); sel.value = ""; }
-      }
-      preview.append(h("div", { class: "vp-row cl-row" }, cb, h("div", { class: "cl-body" }, h("span", { text: it.text }), sel)));
-      return { it, cb, sel };
-    });
-    for (const e of p.errors) preview.append(h("p", { class: "small loss", text: "Ligne ignorée : " + e }));
-    if (!rows.length) return;
-    preview.append(h("div", { class: "btns" }, h("button", { type: "button", class: "btn primary", text: "Ajouter", onclick: () => {
-      const added = [];
-      let bad = false;
-      for (const { it, cb, sel } of rows) {
-        if (!cb.checked) continue;
-        const sid = sel ? sel.value : "";
-        if (sel && !sectionById(sid)) { sel.classList.add("bad"); bad = true; continue; }
-        if (it.kind === "op") { const o = { id: uid(), sectionId: sid, type: it.type, cents: it.cents, date: it.date, label: it.label, pay: "", rec: "", need: it.need }; added.push(["ops", o]); }
-        else if (it.kind === "pend") added.push(["pending", { id: uid(), sectionId: sid, type: "rev", cents: it.cents, date: it.date, expected: it.expected, label: it.label, pay: "", need: false }]);
-        else if (it.kind === "daily") {
-          let sec = dailySec();
-          if (!sec) { sec = { id: uid(), name: "Dépenses du quotidien", color: COLORS[3], notes: "", pinned: false, kind: "perso", rate: 0, rates: [{ from: "2000-01-01", rate: 0 }], reinvest: 0, premium: "", vl: 0 }; added.push(["sections", sec]); }
-          added.push(["ops", { id: uid(), sectionId: sec.id, type: "dep", cents: it.cents, date: it.date, label: it.label, pay: "carte", rec: "", need: false, cat: it.cat }]);
-        } else if (it.kind === "rec") added.push(["recurring", { id: uid(), sectionId: sid, ...it.r, need: false, paused: false }]);
-        else if (it.kind === "event") added.push(["events", { id: uid(), ...it.e }]);
-        else if (it.kind === "note") { const now = Date.now(); added.push(["notesList", { id: uid(), sectionId: it.general ? "" : sid, body: it.body, created: now, updated: now, pinned: false }]); }
-      }
-      if (bad) { status.textContent = "Choisis l'activité des lignes en rouge."; return; }
-      if (!added.length) { status.textContent = "Coche au moins une ligne."; return; }
-      for (const [k, x] of added) data[k].push(x);
-      const before = new Set(data.ops.map((o) => o.id));
-      applyRecurring();
-      for (const o of data.ops) if (!before.has(o.id)) added.push(["ops", o]);
-      if (!save()) { for (const [k, x] of added) data[k] = data[k].filter((y) => y !== x); status.textContent = "Impossible d'enregistrer : stockage plein ou bloqué."; return; }
-      closeSheet(); render("fade");
-      const n = added.length;
-      toast(`${n} élément${n > 1 ? "s" : ""} ajouté${n > 1 ? "s" : ""} depuis Claude`, false, { label: "Annuler", fn: () => {
-        for (const [k, x] of added) data[k] = data[k].filter((y) => y !== x);
-        save(); render("fade"); toast("Annulé");
-      } });
-    } })));
-  };
-  box.value = txt && txt.toUpperCase().includes(CLAUDE_TAG) ? txt : "";
-  openSheet(h("div", { class: "voice claude-imp" },
-    h("h2", { id: "sheet-title", text: "Ajouter depuis Claude" }),
-    status, box,
-    h("div", { class: "btns" },
-      h("button", { type: "button", class: "btn", text: "Coller", onclick: async () => { try { box.value = await navigator.clipboard.readText(); } catch (e) { status.textContent = "Le téléphone a refusé : appuie longuement dans la zone de texte, puis « Coller »."; return; } show(); } }),
-      h("button", { type: "button", class: "btn primary", text: "Lire", onclick: show })),
-    preview,
-    tip("info", "Comment ça marche", "Dans la conversation de ton projet Claude, dis ce que tu as fait (« j'ai vendu une veste 25 € sur Vinted »). Claude répond avec un bloc #MESCOMPTES. Copie sa réponse, puis touche « Coller depuis Claude » dans l'appli : tu vois chaque ligne avant de l'ajouter.")));
-  show();
-}
-
 // ---------- 5.4 : explorateur du graphique ----------
 // En grand, le graphique devient un vrai outil : périodes, doigt qui glisse sur la courbe, activités à cocher, chiffres clés et détail.
 let exState = { range: "30j", cum: false, hidden: new Set() };
@@ -1660,10 +1612,565 @@ function todoCard() {
   return h("section", { class: "card todo", "aria-label": "À faire" }, h("div", { class: "card-head" }, h("h2", { text: "À faire" }), h("span", { class: "todo-n num", text: String(rows.length) })), rows);
 }
 
+
+// ---------- 5.5 : aperçu des lignes écrites par Claude (feuille et assistant) ----------
+function claudeRows(p, status, onAdded) {
+  const wrap = h("div", { class: "cl-prev" });
+  const rows = p.items.map((it) => {
+    const cb = h("input", { type: "checkbox", checked: true, "aria-label": "Garder cette ligne" });
+    let sel = null;
+    if (it.kind === "op" || it.kind === "pend" || it.kind === "rec" || (it.kind === "note" && !it.general)) {
+      sel = h("select", { class: "vp-sel", "aria-label": "Activité" }, liveSecs().map((x) => h("option", { value: x.id, text: x.name })));
+      if (it.sec) sel.value = it.sec.id;
+      else { sel.prepend(h("option", { value: "", text: `Choisis l'activité${it.secName ? " (« " + it.secName + " » inconnue)" : ""}` })); sel.value = ""; }
+    }
+    wrap.append(h("div", { class: "vp-row cl-row" }, cb, h("div", { class: "cl-body" }, h("span", { text: it.text }), sel)));
+    return { it, cb, sel };
+  });
+  for (const e of p.errors) wrap.append(h("p", { class: "small loss", text: "Ligne ignorée : " + e }));
+  if (!rows.length) return wrap;
+  const btn = h("button", { type: "button", class: "btn primary", text: rows.length > 1 ? `Ajouter les ${rows.length}` : "Ajouter", onclick: () => {
+    const added = [];
+    let bad = false;
+    for (const { it, cb, sel } of rows) {
+      if (!cb.checked) continue;
+      const sid = sel ? sel.value : "";
+      if (sel && !sectionById(sid)) { sel.classList.add("bad"); bad = true; continue; }
+      if (it.kind === "op") added.push(["ops", { id: uid(), sectionId: sid, type: it.type, cents: it.cents, date: it.date, label: it.label, pay: "", rec: "", need: it.need }]);
+      else if (it.kind === "pend") added.push(["pending", { id: uid(), sectionId: sid, type: "rev", cents: it.cents, date: it.date, expected: it.expected, label: it.label, pay: "", need: false, rec: "" }]);
+      else if (it.kind === "daily") {
+        let sec = dailySec() || (added.find(([k, x]) => k === "sections") || [])[1];
+        if (!sec) { sec = { id: uid(), name: "Dépenses du quotidien", color: COLORS[3], notes: "", pinned: false, kind: "perso", rate: 0, rates: [{ from: "2000-01-01", rate: 0 }], reinvest: 0, premium: "", vl: 0, archived: false }; added.push(["sections", sec]); }
+        added.push(["ops", { id: uid(), sectionId: sec.id, type: "dep", cents: it.cents, date: it.date, label: it.label, pay: "carte", rec: "", need: false, cat: it.cat }]);
+      } else if (it.kind === "rec") added.push(["recurring", { id: uid(), sectionId: sid, ...it.r, need: false, paused: false }]);
+      else if (it.kind === "event") added.push(["events", { id: uid(), ...it.e }]);
+      else if (it.kind === "note") { const now = Date.now(); added.push(["notesList", { id: uid(), sectionId: it.general ? "" : sid, body: it.body, created: now, updated: now, pinned: false }]); }
+    }
+    if (bad) { status.textContent = "Choisis l'activité des lignes en rouge."; return; }
+    if (!added.length) { status.textContent = "Coche au moins une ligne."; return; }
+    for (const [k, x] of added) data[k].push(x);
+    const beforeOps = new Set(data.ops.map((o) => o.id)), beforePend = new Set(data.pending.map((o) => o.id));
+    applyRecurring();
+    for (const o of data.ops) if (!beforeOps.has(o.id)) added.push(["ops", o]);
+    for (const o of data.pending) if (!beforePend.has(o.id)) added.push(["pending", o]);
+    if (!save()) { for (const [k, x] of added) data[k] = data[k].filter((y) => y !== x); status.textContent = "Impossible d'enregistrer : stockage plein ou bloqué."; return; }
+    onAdded(added, wrap);
+  } });
+  wrap.append(h("div", { class: "btns" }, btn));
+  return wrap;
+}
+function undoAdded(added) {
+  for (const [k, x] of added) data[k] = data[k].filter((y) => y !== x);
+  save(); render("fade"); toast("Annulé");
+}
+function claudeSheet(txt) {
+  const box = h("textarea", { class: "voice-text", rows: "4", maxlength: "20000", placeholder: "Colle ici la réponse de Claude (elle contient #MESCOMPTES).", "aria-label": "Réponse de Claude" });
+  const status = h("p", { class: "voice-status", "aria-live": "polite" });
+  const preview = h("div", { class: "voice-preview" });
+  const show = () => {
+    preview.replaceChildren();
+    const p = parseClaude(box.value);
+    if (!p) { status.textContent = box.value.trim() ? "Je ne trouve pas de bloc #MESCOMPTES dans ce texte. Demande à Claude de te le donner." : "Copie la réponse de Claude, puis touche « Lire ». Rien n'est ajouté sans ton accord."; return; }
+    status.textContent = p.items.length ? `${p.items.length} élément${p.items.length > 1 ? "s" : ""} trouvé${p.items.length > 1 ? "s" : ""}. Vérifie, puis ajoute.` : "Le bloc est vide ou illisible.";
+    preview.append(claudeRows(p, status, (added) => {
+      closeSheet(); render("fade");
+      const n = added.length;
+      toast(`${n} élément${n > 1 ? "s" : ""} ajouté${n > 1 ? "s" : ""} depuis Claude`, false, { label: "Annuler", fn: () => undoAdded(added) });
+    }));
+  };
+  box.value = txt && txt.toUpperCase().includes(CLAUDE_TAG) ? txt : "";
+  openSheet(h("div", { class: "voice claude-imp" },
+    h("h2", { id: "sheet-title", text: "Ajouter depuis Claude" }),
+    status, box,
+    h("div", { class: "btns" },
+      h("button", { type: "button", class: "btn", text: "Coller", onclick: async () => { try { box.value = await navigator.clipboard.readText(); } catch (e) { status.textContent = "Le téléphone a refusé : appuie longuement dans la zone de texte, puis « Coller »."; return; } show(); } }),
+      h("button", { type: "button", class: "btn primary", text: "Lire", onclick: show })),
+    preview,
+    tip("info", "Comment ça marche", "Dans la conversation de ton projet Claude, dis ce que tu as fait. Claude répond avec un bloc #MESCOMPTES. Copie sa réponse, puis touche « Coller depuis Claude » : tu vois chaque ligne avant de l'ajouter. Plus simple encore : active l'assistant intégré dans Réglages.")));
+  show();
+}
+
+// ---------- 5.5 : assistant IA intégré (Claude), avec ta propre clé ----------
+// La clé reste sur ce téléphone (chiffrée si le chiffrement est activé). Tes données partent chez Anthropic
+// uniquement quand tu envoies un message à l'assistant. Rien de tout ça n'est dans le code public.
+const AI_KEY = "monAppli.ai";
+const AI_URL = "https://api.anthropic.com/v1/messages";
+const AI_MODELS = [["claude-haiku-5-5", "Rapide et très économique (Haiku 5.5)"], ["claude-sonnet-5-5", "Expert, plus cher (Sonnet 5.5)"]];
+let aiMem = null, aiChat = [];
+function aiCfg() {
+  if (aiMem) return aiMem;
+  try {
+    const o = JSON.parse(localStorage.getItem(AI_KEY) || "null");
+    if (o && typeof o.key === "string" && o.key) { aiMem = { key: o.key, model: AI_MODELS.some((m) => m[0] === o.model) ? o.model : AI_MODELS[0][0] }; return aiMem; }
+  } catch (e) {}
+  return null;
+}
+async function setAiCfg(c) {
+  aiMem = c;
+  try {
+    if (!c) { localStorage.removeItem(AI_KEY); return true; }
+    localStorage.setItem(AI_KEY, JSON.stringify(encOn() && dek ? await encJSON(c) : c));
+    return true;
+  } catch (e) { return false; }
+}
+async function aiUnlock() {
+  try { const o = JSON.parse(localStorage.getItem(AI_KEY) || "null"); if (o && o.iv && o.ct && dek) aiMem = await decJSON(o); } catch (e) { aiMem = null; }
+}
+const AI_RULES = `Tu es l'assistant intégré à l'appli « Mes comptes » de l'utilisateur. Il est micro-entrepreneur en France (livraison Uber, revente sur Vinted, achat-revente) et débutant en gestion. Tu le tutoies, tu réponds en français, court, clair et concret, sans jargon.
+
+Tu as deux rôles.
+1) Enregistrer ce qu'il fait. Quand il décrit une vente, une dépense, un achat de stock, de l'argent pas encore reçu, une dépense du quotidien, un abonnement, un rendez-vous ou une note, réponds en une phrase, puis écris un bloc exactement dans ce format (sans bloc de code) :
+#MESCOMPTES
+revenu ; 25,00 ; Vinted ; Veste Nike ; aujourd'hui
+depense ; 60,00 ; Uber ; Essence ; hier ; obligatoire
+investi ; 8,50 ; Achat-revente ; Lot de vestes ; 06/12/2026
+attente ; 40,00 ; Vinted ; Doudoune ; aujourd'hui ; 12/12/2026
+quotidien ; 12,50 ; Resto ; Kebab ; aujourd'hui
+recurrent ; depense ; 12,99 ; Perso ; Netflix ; 15/12/2026 ; mois
+rdv ; 10/12/2026 ; 09:30 ; Comptable ; Paris
+note ; Uber ; Penser à faire le plein le dimanche
+#FIN
+Règles : une ligne par élément, point-virgule comme séparateur, montants avec virgule, dates « aujourd'hui », « hier », « demain » ou JJ/MM/AAAA. « obligatoire » seulement pour un besoin vital (loyer, carburant, assurance). Catégories du quotidien : Resto, Courses, Sorties, Transport, Shopping, Santé, Autre. Fréquences du récurrent : semaine, mois, an, ou un nombre de jours comme 28j. Utilise les noms d'activités existants. N'invente jamais un montant, une date ou une activité : s'il manque une information indispensable, pose une seule question et n'écris pas de bloc. L'appli montre les lignes et il valide d'un geste.
+2) Le conseiller comme le ferait un expert-comptable et un conseiller en gestion, à partir de ses vrais chiffres ci-dessous. Le net = revenus − dépenses − investi − URSSAF. Distingue ce qui est calculé de ce que tu supposes. Termine par une action concrète. Pour une décision fiscale ou juridique importante, rappelle que tu n'es pas expert-comptable et qu'il faut confirmer avec un professionnel. Pas de conseil d'investissement sur des produits financiers précis.
+Ne recopie jamais les données brutes ou les identifiants techniques.`;
+function aiContext() {
+  let payload = advisorPayload();
+  if (payload.length > 240000) {
+    // Trop long : on garde les 6 derniers mois d'opérations, le résumé de l'appli suffit pour le reste.
+    const from = isoOf(new Date(new Date().getFullYear(), new Date().getMonth() - 6, 1));
+    const o = JSON.parse(payload); o.data.ops = o.data.ops.filter((x) => x.date >= from); o.note = "Opérations limitées aux 6 derniers mois.";
+    payload = JSON.stringify(o).slice(0, 240000);
+  }
+  const adv = advice().map((x) => `- [${LEVELS[x.level].label}] ${x.title} : ${x.text}`).join("\n");
+  const hs = data.ops.length ? healthScore() : null;
+  return `Aujourd'hui : ${longDay(todayISO())} ${new Date().getFullYear()} (${todayISO()}).
+Activités existantes : ${liveSecs().map((s0) => `${s0.name} (${KINDS[s0.kind].label}${s0.rate ? ", URSSAF " + pctText(s0.rate + (s0.vl || 0)) : ""})`).join(", ") || "aucune"}.
+${hs ? `Santé financière calculée par l'appli : ${hs.score}/100 (${hs.label}).` : ""}
+Analyse calculée par l'appli :
+${adv || "- Pas encore assez de données."}
+
+Données complètes de l'appli (JSON) :
+${payload}`;
+}
+async function aiAsk(messages, ctx, cfg) {
+  const c = cfg || aiCfg();
+  if (!c) throw Object.assign(new Error("Assistant non activé."), { code: "nokey" });
+  let res;
+  try {
+    res = await fetch(AI_URL, { method: "POST", referrerPolicy: "no-referrer", headers: { "content-type": "application/json", "x-api-key": c.key, "anthropic-version": "2023-06-01", "anthropic-dangerous-direct-browser-access": "true" },
+      body: JSON.stringify({ model: c.model, max_tokens: 1500, system: [{ type: "text", text: AI_RULES }, { type: "text", text: ctx, cache_control: { type: "ephemeral" } }], messages }) });
+  } catch (e) { throw new Error("Pas de connexion internet, ou Claude est injoignable."); }
+  let j = null;
+  try { j = await res.json(); } catch (e) {}
+  if (!res.ok) {
+    const m = (j && j.error && j.error.message) || "";
+    throw new Error(res.status === 401 ? "Clé refusée. Vérifie-la dans Réglages, Assistant IA."
+      : res.status === 429 ? "Trop de demandes d'un coup. Réessaie dans une minute."
+      : /credit|balance|billing/i.test(m) ? "Plus de crédit sur ton compte Claude API. Recharge-le sur platform.claude.com."
+      : res.status >= 500 ? "Claude est surchargé. Réessaie dans un instant." : "Demande refusée par Claude" + (m ? " : " + m.slice(0, 120) : "."));
+  }
+  return ((j && j.content) || []).filter((b) => b.type === "text").map((b) => b.text).join("\n").trim();
+}
+// Texte de Claude sans le bloc #MESCOMPTES, en paragraphes et listes simples (jamais de HTML).
+function aiTextEls(txt) {
+  const a = txt.toUpperCase().indexOf(CLAUDE_TAG);
+  let clean0 = txt;
+  if (a >= 0) { const b = txt.toUpperCase().indexOf("#FIN", a); clean0 = txt.slice(0, a) + (b > a ? txt.slice(b + 4) : ""); }
+  clean0 = clean0.replace(/```[a-z]*\n?/gi, "").replace(/\*\*(.+?)\*\*/g, "$1").replace(/^#{1,6}\s*/gm, "").trim();
+  const out = [];
+  let ul = null;
+  for (const line of clean0.split(/\n/)) {
+    const l = line.trim();
+    if (!l) { ul = null; continue; }
+    const m = l.match(/^([-•*]|\d+[.)])\s+(.*)$/);
+    if (m) { if (!ul) { ul = h("ul", { class: "ai-ul" }); out.push(ul); } ul.append(h("li", { text: m[2] })); }
+    else { ul = null; out.push(h("p", { text: l })); }
+  }
+  return out;
+}
+function sendIcon() {
+  return s("svg", { viewBox: "0 0 20 20", width: "20", height: "20", "aria-hidden": "true" },
+    s("path", { d: "M10 16V4M5 9l5-5 5 5", fill: "none", stroke: "currentColor", "stroke-width": "2.2", "stroke-linecap": "round", "stroke-linejoin": "round" }));
+}
+const AI_STARTERS = ["Fais-moi le bilan de ce mois", "Où est-ce que je perds de l'argent ?", "Quelle activité rapporte le plus par heure ?", "Combien je peux mettre de côté ?"];
+function assistantSheet(preset, listenNow) {
+  if (!aiCfg()) { aiSetupSheet(); return; }
+  const ctx = aiContext();
+  const list = h("div", { class: "ai-list", "aria-live": "polite" });
+  const input = h("textarea", { class: "ai-in", rows: "1", maxlength: "2000", placeholder: "Dis ce que tu as fait, ou pose une question", "aria-label": "Ton message" });
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  const mic = h("button", { type: "button", class: "ai-mic", "aria-label": "Dicter", hidden: !SR }, micIcon(22));
+  const send = h("button", { type: "button", class: "ai-send", "aria-label": "Envoyer" }, sendIcon());
+  let busy = false, rec = null, err = "";
+  const grow = () => { input.style.height = "auto"; input.style.height = Math.min(140, input.scrollHeight) + "px"; };
+  input.addEventListener("input", grow);
+  const bubble = (m) => {
+    if (m.role === "user") return h("div", { class: "ai-msg me" }, h("p", { text: m.content }));
+    const el = h("div", { class: "ai-msg bot" }, aiTextEls(m.content));
+    const p = parseClaude(m.content);
+    if (p && (p.items.length || p.errors.length)) {
+      const status = h("p", { class: "small ai-status", "aria-live": "polite" });
+      if (m.added) el.append(h("div", { class: "ai-done" }, h("span", { text: `▲ ${m.added.length} élément${m.added.length > 1 ? "s" : ""} ajouté${m.added.length > 1 ? "s" : ""}` }),
+        h("button", { type: "button", class: "link small", text: "Annuler", onclick: () => { undoAdded(m.added); m.added = null; m.undone = true; paint(); } })));
+      else if (m.undone) el.append(h("p", { class: "small muted", text: "Ajout annulé." }));
+      else el.append(h("div", { class: "ai-card" }, claudeRows(p, status, (added) => { m.added = added; render(null); paint(); }), status));
+    }
+    return el;
+  };
+  const paint = () => {
+    const kids = aiChat.map(bubble);
+    if (!aiChat.length) kids.push(h("div", { class: "ai-empty" },
+      h("p", { class: "ai-hello", text: "Dis-moi ce que tu as fait, ou demande un conseil. Je connais tes chiffres." }),
+      h("div", { class: "ai-starters" }, AI_STARTERS.map((q) => h("button", { type: "button", class: "chip", text: q, onclick: () => ask0(q) })))));
+    if (busy) kids.push(h("div", { class: "ai-msg bot typing", "aria-label": "Claude écrit" }, h("span"), h("span"), h("span")));
+    if (err && !busy) kids.push(h("div", { class: "ai-msg bot ai-err", role: "alert" }, h("p", { text: "▼ " + err })));
+    list.replaceChildren(...kids);
+    requestAnimationFrame(() => { list.scrollTop = list.scrollHeight; });
+  };
+  const ask0 = async (q) => {
+    const text = String(q || "").trim();
+    if (!text || busy) return;
+    err = "";
+    aiChat.push({ role: "user", content: text.slice(0, 2000) });
+    input.value = ""; grow();
+    busy = true; paint();
+    try {
+      const msgs = aiChat.slice(-20).map((m) => ({ role: m.role, content: m.content }));
+      if (msgs[0].role !== "user") msgs.shift();
+      const answer = await aiAsk(msgs, ctx);
+      aiChat.push({ role: "assistant", content: answer || "Je n'ai pas de réponse, reformule ta question." });
+    } catch (e) {
+      aiChat.pop();
+      input.value = text; grow();
+      err = e.message || "Erreur inconnue.";
+    }
+    busy = false; paint();
+  };
+  send.addEventListener("click", () => ask0(input.value));
+  input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); ask0(input.value); } });
+  const listen = () => {
+    if (rec) { try { rec.stop(); } catch (e) {} return; }
+    try {
+      rec = new SR(); rec.lang = "fr-FR"; rec.interimResults = true; rec.continuous = false;
+      const start = input.value ? input.value.trim() + " " : "";
+      rec.onresult = (e) => { input.value = start + mergeTranscripts(Array.from(e.results).map((r) => r[0].transcript)); grow(); };
+      rec.onerror = () => {};
+      rec.onend = () => { rec = null; mic.classList.remove("on"); if (input.value.trim()) ask0(input.value); };
+      rec.start(); mic.classList.add("on");
+    } catch (e) { rec = null; mic.classList.remove("on"); }
+  };
+  mic.addEventListener("click", listen);
+  const c = aiCfg();
+  openSheet(h("div", { class: "ai" },
+    h("div", { class: "ai-top" }, h("h2", { id: "sheet-title", text: "Assistant" }),
+      h("span", { class: "ai-model", text: c.model.includes("sonnet") ? "Expert" : "Rapide" }),
+      aiChat.length ? h("button", { type: "button", class: "link small", text: "Nouvelle discussion", onclick: () => { aiChat = []; paint(); } }) : null),
+    list,
+    h("div", { class: "ai-bar" }, mic, input, send)), "full-sheet ai-sheet");
+  paint();
+  if (preset) ask0(preset);
+  else if (listenNow && SR) listen();
+  else setTimeout(() => input.focus(), 80);
+}
+function openVoice() { if (aiCfg()) assistantSheet(null, true); else voiceSheet(); }
+function aiSetupSheet() {
+  const key = h("input", { type: "password", autocomplete: "off", spellcheck: "false", placeholder: "sk-ant-…", "aria-label": "Clé API Claude" });
+  const model = h("select", { "aria-label": "Modèle" }, AI_MODELS.map(([k, l]) => h("option", { value: k, text: l })));
+  const cur = aiCfg();
+  if (cur) model.value = cur.model;
+  const status = h("p", { class: "small", "aria-live": "polite" });
+  const form = formWith(status,
+    h("h2", { id: "sheet-title", text: "Activer l'assistant IA" }),
+    h("ol", { class: "steps" },
+      h("li", { text: "Crée un compte développeur Claude sur platform.claude.com (c'est séparé de ton abonnement Claude)." }),
+      h("li", { text: "Ajoute 5 € de crédit et fixe une limite de dépense mensuelle (par exemple 5 €)." }),
+      h("li", { text: "Crée une clé API, copie-la et colle-la ici." })),
+    h("label", { class: "field" }, h("span", { text: "Clé API" }), key),
+    h("label", { class: "field" }, h("span", { text: "Modèle" }), model),
+    status,
+    h("div", { class: "btns" }, h("button", { class: "btn primary", type: "submit", text: "Tester et enregistrer" }), h("button", { class: "btn", type: "button", text: "Annuler", onclick: closeSheet })),
+    tip("info", "Ce que ça coûte, ce qui est envoyé", "Avec le modèle rapide, une question coûte en général moins d'un centime. Ta clé reste sur ce téléphone, jamais dans le code de l'appli. Tes chiffres et tes notes sont envoyés à Claude (Anthropic) seulement quand tu écris à l'assistant."));
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const k = key.value.trim();
+    if (!/^sk-ant-[A-Za-z0-9_\-]{20,}$/.test(k)) { status.textContent = "Cette clé n'a pas le bon format (elle commence par sk-ant-)."; status.className = "small loss"; return; }
+    status.textContent = "Test en cours…"; status.className = "small";
+    const cfg = { key: k, model: AI_MODELS.some((m) => m[0] === model.value) ? model.value : AI_MODELS[0][0] };
+    try { await aiAsk([{ role: "user", content: "Réponds juste : OK" }], "Test de connexion.", cfg); }
+    catch (err) { status.textContent = "▼ " + err.message; status.className = "small loss"; return; }
+    if (!(await setAiCfg(cfg))) { status.textContent = "Impossible d'enregistrer la clé sur ce téléphone."; status.className = "small loss"; return; }
+    closeSheet(); render("fade"); toast("Assistant activé. Touche la boule micro pour lui parler.", true);
+  });
+  openSheet(form);
+}
+function aiSettingsCard() {
+  const c = aiCfg();
+  const card = h("section", { class: "card backup" }, h("div", { class: "card-head" }, h("h2", { text: "Assistant IA" })));
+  if (!c) {
+    card.append(h("p", { text: "Parle à l'appli comme à un comptable : « j'ai vendu une veste 25 € sur Vinted », « où je perds de l'argent ? ». L'assistant enregistre et te conseille, sans copier-coller." }),
+      h("div", { class: "btns" }, h("button", { class: "btn primary", type: "button", text: "Activer l'assistant", onclick: aiSetupSheet })));
+  } else {
+    const model = h("select", { "aria-label": "Modèle" }, AI_MODELS.map(([k, l]) => h("option", { value: k, text: l })));
+    model.value = c.model;
+    model.addEventListener("change", async () => { await setAiCfg({ ...aiCfg(), model: model.value }); toast("Modèle changé"); });
+    card.append(h("p", { text: "▲ Assistant activé. La boule micro ouvre l'assistant." }),
+      h("label", { class: "field" }, h("span", { text: "Modèle" }), model),
+      h("div", { class: "btns" },
+        h("button", { class: "btn", type: "button", text: "Ouvrir l'assistant", onclick: () => assistantSheet() }),
+        h("button", { class: "btn", type: "button", text: "Changer de clé", onclick: aiSetupSheet }),
+        h("button", { class: "btn danger", type: "button", text: "Retirer la clé", onclick: async () => {
+          if (!(await ask({ title: "Retirer la clé de l'assistant ?", text: "L'assistant sera désactivé sur ce téléphone. Pense aussi à supprimer la clé sur platform.claude.com si tu ne t'en sers plus.", ok: "Retirer" }))) return;
+          await setAiCfg(null); aiChat = []; render("fade"); toast("Clé retirée");
+        } })));
+  }
+  card.append(h("p", { class: "hint", text: "Coût : quelques centimes par mois avec le modèle rapide. Tes données ne partent chez Claude qu'au moment où tu écris à l'assistant." }));
+  return card;
+}
+
+// ---------- 5.5 : chiffrement des données (AES-256, clé protégée par Face ID) ----------
+// La clé qui chiffre tes données est elle-même chiffrée deux fois : par Face ID (extension PRF du trousseau iCloud)
+// et par une clé de secours que tu notes sur papier. Sans l'une des deux, les données sont illisibles.
+const TE = new TextEncoder(), TD = new TextDecoder();
+function encCfg() { try { const c = JSON.parse(localStorage.getItem(ENC_CFG) || "null"); return c && c.v === 1 && c.cred && c.prf && c.rec ? c : null; } catch (e) { return null; } }
+const encOn = () => !!encCfg();
+function b64big(u8) { let s0 = ""; for (let i = 0; i < u8.length; i += 0x8000) s0 += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); return btoa(s0); }
+async function aesEnc(key, bytes) { const iv = rand(12); return { iv: b64e(iv), ct: b64big(new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, bytes))) }; }
+async function aesDec(key, box) { return new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: b64d(box.iv) }, key, b64d(box.ct))); }
+const encJSON = async (obj) => aesEnc(dek, TE.encode(JSON.stringify(obj)));
+const decJSON = async (box) => JSON.parse(TD.decode(await aesDec(dek, box)));
+async function kekFromPrf(out, salt) {
+  const base = await crypto.subtle.importKey("raw", out, "HKDF", false, ["deriveKey"]);
+  return crypto.subtle.deriveKey({ name: "HKDF", hash: "SHA-256", salt: b64d(salt), info: TE.encode("mes-comptes-kek-v1") }, base, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+}
+const REC_ALPHA = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+const normRec = (t) => String(t || "").toUpperCase().replace(/[^A-Z2-9]/g, "");
+async function kekFromRec(code, salt) {
+  const base = await crypto.subtle.importKey("raw", TE.encode(normRec(code)), "PBKDF2", false, ["deriveKey"]);
+  return crypto.subtle.deriveKey({ name: "PBKDF2", hash: "SHA-256", salt: b64d(salt), iterations: 310000 }, base, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+}
+function newRecCode() { const b = rand(32); let t = ""; for (const x of b) t += REC_ALPHA[x & 31]; return t.match(/.{4}/g).join("-"); }
+async function prfCreate() {
+  const cred = await navigator.credentials.create({ publicKey: {
+    challenge: rand(32), rp: { name: "Mes comptes", id: location.hostname },
+    user: { id: rand(16), name: "mes-comptes-coffre", displayName: "Mes comptes (coffre)" },
+    pubKeyCredParams: [{ type: "public-key", alg: -7 }, { type: "public-key", alg: -257 }],
+    authenticatorSelection: { authenticatorAttachment: "platform", userVerification: "required", residentKey: "preferred" },
+    timeout: 60000, attestation: "none", extensions: { prf: {} } } });
+  if (!cred) throw new Error("annulé");
+  const ext = cred.getClientExtensionResults ? cred.getClientExtensionResults() : {};
+  if (!ext.prf || ext.prf.enabled === false) throw Object.assign(new Error("noprf"), { code: "noprf" });
+  return b64e(new Uint8Array(cred.rawId));
+}
+async function prfGet(cred, salt) {
+  const r = await navigator.credentials.get({ publicKey: { challenge: rand(32), rpId: location.hostname,
+    allowCredentials: [{ type: "public-key", id: b64d(cred), transports: ["internal", "hybrid"] }], userVerification: "required", timeout: 60000,
+    extensions: { prf: { eval: { first: b64d(salt) } } } } });
+  const ext = r && r.getClientExtensionResults ? r.getClientExtensionResults() : {};
+  const out = ext.prf && ext.prf.results && ext.prf.results.first;
+  if (!out) throw Object.assign(new Error("noprf"), { code: "noprf" });
+  return new Uint8Array(out);
+}
+// Écriture chiffrée : les enregistrements partent dans l'ordre, toujours la version la plus récente.
+let encQ = Promise.resolve(), encDirty = false;
+function queueEncWrite() {
+  encDirty = true;
+  encQ = encQ.then(async () => {
+    if (!encDirty || !dek) return;
+    encDirty = false;
+    const box = await encJSON(data);
+    localStorage.setItem(ENC_KEY, JSON.stringify(box));
+  }).catch(() => toast("▼ Enregistrement chiffré impossible : stockage plein ?", true));
+  return encQ;
+}
+async function encUnlockWith(rawKey) {
+  dek = await crypto.subtle.importKey("raw", rawKey, "AES-GCM", false, ["encrypt", "decrypt"]);
+  const raw = localStorage.getItem(ENC_KEY);
+  let box = raw ? JSON.parse(raw) : null;
+  if (!box) { const back = await idbGet("latest"); box = back ? JSON.parse(back) : null; }
+  if (!box || !box.iv) throw new Error("vide");
+  data = clean(await decJSON(box));
+  encLocked = false;
+  loadBroken = false;
+  await aiUnlock();
+  if (!localStorage.getItem(ENC_KEY)) queueEncWrite();
+  if (applyRecurring()) save();
+}
+function encWipe() { dek = null; aiMem = null; aiChat = []; lastRecCode = null; encLocked = true; data = clean(null); dropPeeks(); }
+async function enableEncryption(onCode) {
+  const cred = await prfCreate();
+  const prfSalt = b64e(rand(32)), kSalt = b64e(rand(16)), rSalt = b64e(rand(16));
+  const out = await prfGet(cred, prfSalt);
+  const key = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, true, ["encrypt", "decrypt"]);
+  const raw = new Uint8Array(await crypto.subtle.exportKey("raw", key));
+  const code = newRecCode();
+  const prfWrap = await aesEnc(await kekFromPrf(out, kSalt), raw);
+  const recWrap = await aesEnc(await kekFromRec(code, rSalt), raw);
+  const prevDek = dek;
+  dek = await crypto.subtle.importKey("raw", raw, "AES-GCM", false, ["encrypt", "decrypt"]);
+  raw.fill(0);
+  const box = await encJSON(data);
+  // Vérifie qu'on relit bien la même chose avant d'effacer la version en clair.
+  if (JSON.stringify(await decJSON(box)) !== JSON.stringify(data)) { dek = prevDek; throw new Error("vérification"); }
+  localStorage.setItem(ENC_KEY, JSON.stringify(box));
+  localStorage.setItem(ENC_CFG, JSON.stringify({ v: 1, cred, prf: { salt: prfSalt, kSalt, ...prfWrap }, rec: { salt: rSalt, ...recWrap }, since: todayISO() }));
+  localStorage.removeItem(KEY); localStorage.removeItem(KEY + ".secours");
+  if (aiMem) await setAiCfg(aiMem);
+  try { await idbClear(); } catch (e) {}
+  scheduleCopy();
+  onCode(code);
+}
+async function disableEncryption() {
+  localStorage.setItem(KEY, JSON.stringify(data));
+  const back = JSON.parse(localStorage.getItem(KEY));
+  if (!back || back.ops.length !== data.ops.length || back.sections.length !== data.sections.length) { localStorage.removeItem(KEY); throw new Error("vérification"); }
+  localStorage.removeItem(ENC_KEY); localStorage.removeItem(ENC_CFG);
+  const ai = aiMem; dek = null;
+  if (ai) await setAiCfg(ai);
+  try { await idbClear(); } catch (e) {}
+  scheduleCopy();
+}
+// Après une ouverture avec la clé de secours : nouveau Face ID, même coffre.
+async function rebindFaceId() {
+  const c = encCfg();
+  const rawKey = await recoverRawKey();
+  if (!rawKey) throw new Error("clé");
+  const cred = await prfCreate(), prfSalt = b64e(rand(32)), kSalt = b64e(rand(16));
+  const out = await prfGet(cred, prfSalt);
+  const prfWrap = await aesEnc(await kekFromPrf(out, kSalt), rawKey);
+  rawKey.fill(0);
+  c.cred = cred; c.prf = { salt: prfSalt, kSalt, ...prfWrap };
+  localStorage.setItem(ENC_CFG, JSON.stringify(c));
+  lastRecCode = null;
+}
+let lastRecCode = null;
+// Nouvelle clé de secours (l'ancienne ne marche plus) : Face ID redonne accès à la clé du coffre.
+async function newRecovery() {
+  const c = encCfg(), out = await prfGet(c.cred, c.prf.salt);
+  const rawKey = await aesDec(await kekFromPrf(out, c.prf.kSalt), c.prf);
+  const code = newRecCode(), rSalt = b64e(rand(16));
+  c.rec = { salt: rSalt, ...(await aesEnc(await kekFromRec(code, rSalt), rawKey)) };
+  rawKey.fill(0);
+  localStorage.setItem(ENC_CFG, JSON.stringify(c));
+  return code;
+}
+const recoverRawKey = async () => { if (!lastRecCode) return null; const c = encCfg(); return aesDec(await kekFromRec(lastRecCode, c.rec.salt), c.rec); };
+function showEncLock(auto) {
+  const c = encCfg();
+  if (!c) return false;
+  if (document.getElementById("lock")) return true;
+  if (!encLocked) encWipe();
+  closeSheet(); if (menu.open) menu.close();
+  app.replaceChildren(); floatBox().replaceChildren();
+  const msg = h("p", { class: "lock-msg", "aria-live": "polite", text: "Tes données sont chiffrées sur ce téléphone." });
+  let box = null;
+  const done = () => {
+    box.classList.add("out"); box.removeAttribute("id");
+    setTimeout(() => box.remove(), 280);
+    document.body.classList.remove("veiled");
+    render("fade");
+  };
+  const tryFace = async (silent) => {
+    try {
+      msg.textContent = "Face ID…"; msg.className = "lock-msg";
+      const cfg = encCfg(), out = await prfGet(cfg.cred, cfg.prf.salt);
+      const rawKey = await aesDec(await kekFromPrf(out, cfg.prf.kSalt), cfg.prf);
+      await encUnlockWith(rawKey); rawKey.fill(0);
+      done();
+    } catch (e) {
+      msg.textContent = silent ? "Touche « Déverrouiller avec Face ID »." : e.code === "noprf" ? "Face ID ne peut pas ouvrir le coffre sur ce téléphone. Utilise ta clé de secours." : "Face ID n'a pas fonctionné. Réessaie, ou utilise ta clé de secours.";
+      msg.className = silent ? "lock-msg" : "lock-msg loss";
+    }
+  };
+  const recIn = h("input", { class: "rec-in", autocomplete: "off", autocapitalize: "characters", spellcheck: "false", placeholder: "XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX", "aria-label": "Clé de secours" });
+  const recForm = h("form", { class: "rec-form", hidden: true }, recIn, h("button", { class: "btn primary", type: "submit", text: "Ouvrir avec la clé de secours" }));
+  recForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (normRec(recIn.value).length !== 32) { msg.textContent = "La clé de secours fait 32 caractères."; msg.className = "lock-msg loss"; return; }
+    msg.textContent = "Vérification…"; msg.className = "lock-msg";
+    try {
+      const cfg = encCfg(), rawKey = await aesDec(await kekFromRec(recIn.value, cfg.rec.salt), cfg.rec);
+      lastRecCode = recIn.value;
+      await encUnlockWith(rawKey); rawKey.fill(0);
+      done();
+      toast("Ouvert avec la clé de secours", false, { label: "Refaire Face ID", fn: async () => { try { await rebindFaceId(); toast("Face ID réactivé pour le coffre"); } catch (err) { toast("Face ID n'a pas pu être réactivé.", true); } } });
+    } catch (err) { msg.textContent = "Clé de secours incorrecte."; msg.className = "lock-msg loss"; }
+  });
+  box = h("div", { id: "lock", class: "lockscreen enc-lock", role: "dialog", "aria-modal": "true", "aria-label": "Appli verrouillée" },
+    h("img", { class: "lock-logo", src: "logo-192.png", alt: "" }),
+    h("h2", { class: "pin-title", text: "Mes comptes" }), msg,
+    h("button", { type: "button", class: "btn primary lock-fid", onclick: () => tryFace(false) }, faceIcon(), h("span", { text: "Déverrouiller avec Face ID" })),
+    h("button", { type: "button", class: "link lock-forgot", text: "Utiliser ma clé de secours", onclick: (e) => { recForm.hidden = false; e.currentTarget.hidden = true; recIn.focus(); } }),
+    recForm,
+    h("button", { type: "button", class: "link small lock-forgot muted", text: "Je n'ai plus ni Face ID ni ma clé", onclick: forgotPin }));
+  document.body.append(box);
+  if (auto) setTimeout(() => tryFace(true), 350);
+  return true;
+}
+function encSection() {
+  const wrap = h("div", { class: "enc-sec" });
+  if (encOn()) {
+    wrap.append(h("p", { text: `▲ Données chiffrées (AES-256) depuis le ${niceDate(encCfg().since || todayISO())}. L'appli s'ouvre avec Face ID ou ta clé de secours.` }),
+      h("div", { class: "btns" },
+        h("button", { class: "btn", type: "button", text: "Verrouiller maintenant", onclick: () => showEncLock(false) }),
+        h("button", { class: "btn", type: "button", text: "Nouvelle clé de secours", onclick: async () => {
+          if (!(await ask({ title: "Créer une nouvelle clé de secours ?", text: "L'ancienne clé ne marchera plus. Face ID va te le demander.", ok: "Créer", danger: false, icon: "info" }))) return;
+          try { recCodeSheet(await newRecovery()); } catch (e) { toast("▼ Clé non changée (Face ID annulé ou refusé).", true); }
+        } }),
+        h("button", { class: "btn danger", type: "button", text: "Désactiver le chiffrement", onclick: async () => {
+          if (!(await ask({ title: "Désactiver le chiffrement ?", text: "Tes données seront de nouveau enregistrées en clair sur ce téléphone, protégées seulement par le code de l'iPhone.", ok: "Désactiver" }))) return;
+          try { await disableEncryption(); render("fade"); toast("Chiffrement désactivé"); } catch (e) { toast("▼ Impossible de désactiver : rien n'a été changé.", true); }
+        } })));
+    return wrap;
+  }
+  wrap.append(h("p", { text: "Chiffre tes données sur ce téléphone : même en copiant la mémoire de l'appli, personne ne peut les lire sans ton visage ou ta clé de secours." }),
+    h("div", { class: "btns" }, h("button", { class: "btn", type: "button", text: "Chiffrer mes données", onclick: encSetupSheet })));
+  return wrap;
+}
+function encSetupSheet() {
+  const ok = h("input", { type: "checkbox" });
+  const status = h("p", { class: "small", "aria-live": "polite" });
+  const go2 = h("button", { class: "btn primary", type: "button", text: "Activer avec Face ID", disabled: true });
+  ok.addEventListener("change", () => { go2.disabled = !ok.checked; });
+  go2.addEventListener("click", async () => {
+    if (!(await faceIdAvailable())) { status.textContent = "▼ Face ID n'est pas disponible ici. Le chiffrement demande Face ID."; status.className = "small loss"; return; }
+    go2.disabled = true; status.textContent = "Face ID va te le demander deux fois."; status.className = "small";
+    try {
+      await enableEncryption((code) => recCodeSheet(code));
+    } catch (e) {
+      go2.disabled = false;
+      status.textContent = e.code === "noprf" ? "▼ Ce téléphone ou ce navigateur ne permet pas de chiffrer avec Face ID (il faut iOS 18 ou plus récent). Rien n'a été changé."
+        : "▼ Chiffrement non activé (annulé ou refusé). Rien n'a été changé.";
+      status.className = "small loss";
+    }
+  });
+  openSheet(h("div", { class: "enc-setup" },
+    h("h2", { id: "sheet-title", text: "Chiffrer mes données" }),
+    h("ol", { class: "steps" },
+      h("li", null, "Fais d'abord une sauvegarde dans iCloud. ", h("button", { class: "link", type: "button", text: "Sauvegarder maintenant", onclick: exportData })),
+      h("li", { text: "Active avec Face ID : la clé de tes données est rangée dans le trousseau de ton iPhone." }),
+      h("li", { text: "Note la clé de secours qui s'affiche, sur papier. Elle sert si Face ID ne marche plus." })),
+    h("label", { class: "check" }, ok, h("span", { text: "J'ai une sauvegarde récente dans iCloud" })),
+    status,
+    h("div", { class: "btns" }, go2, h("button", { class: "btn", type: "button", text: "Annuler", onclick: closeSheet })),
+    tip("danger", "À savoir", "Si tu perds à la fois Face ID (téléphone changé sans trousseau iCloud) et ta clé de secours, les données de ce téléphone sont perdues : il faudra restaurer ta sauvegarde iCloud. Ta sauvegarde iCloud, elle, n'est pas chiffrée par l'appli.")));
+}
+function recCodeSheet(code) {
+  const ok = h("input", { type: "checkbox" });
+  const close = h("button", { class: "btn primary", type: "button", text: "Terminé", disabled: true, onclick: () => { closeSheet(); render("fade"); toast("Données chiffrées"); } });
+  ok.addEventListener("change", () => { close.disabled = !ok.checked; });
+  openSheet(h("div", { class: "enc-setup" },
+    h("h2", { id: "sheet-title", text: "Ta clé de secours" }),
+    h("p", { text: "Recopie-la sur papier et range-la. Elle ne sera plus jamais affichée." }),
+    h("p", { class: "rec-code num", text: code }),
+    h("label", { class: "check" }, ok, h("span", { text: "Je l'ai notée sur papier" })),
+    h("div", { class: "btns" }, close)));
+}
+
 // ---------- Sauvegarde ----------
 function backupView() {
   return [...pageHeader("Réglages et sauvegarde"),
     securityCard(),
+    aiSettingsCard(),
     h("a", { class: "arch-btn trash-link", href: "#/corbeille" }, trashIcon(20), h("span", { text: "Corbeille" }), h("span", { class: "arch-count", text: String(data.trash.length) })),
     bankCard(),
     h("section", { class: "card backup" },
@@ -1891,7 +2398,7 @@ function receiveSheet(p, secId) {
     if (c === null) { err.textContent = "Indique le montant reçu, supérieur à 0."; amount.focus(); return; }
     if (!isDate(date.value)) { err.textContent = "Choisis une date."; return; }
     data.pending = data.pending.filter((x) => x !== p);
-    data.ops.push({ id: p.id, sectionId: p.sectionId, type: p.type, cents: c, date: date.value, label: p.label, pay: pay.value, rec: "", need: !!p.need });
+    data.ops.push({ id: p.id, sectionId: p.sectionId, type: p.type, cents: c, date: date.value, label: p.label, pay: pay.value, rec: p.rec || "", need: !!p.need });
     if (!save()) { err.textContent = "Impossible d'enregistrer : stockage plein ou bloqué."; return; }
     render("fade"); toast(`${money(c)} reçus`);
     if (pendingList(secId).length) pendingSheet(secId); else closeSheet();
@@ -1938,6 +2445,7 @@ function recurringSheet(r, presetSec) {
     everyWrap,
     h("label", { class: "field" }, h("span", { text: editing ? "Prochaine échéance" : "Première échéance" }), next),
     needWrap,
+    h("p", { class: "hint", text: "Un revenu récurrent arrive « en attente » à chaque échéance : il compte quand tu confirmes l'avoir reçu." }),
     editing ? h("label", { class: "check" }, paused, h("span", { text: "Mettre en pause" })) : null,
     sheetButtons(editing ? "Enregistrer" : "Ajouter", editing ? h("button", { class: "btn danger", type: "button", text: "Supprimer", onclick: async () => {
       if (!(await ask({ title: "Supprimer cette récurrence ?", text: "Les opérations déjà enregistrées restent. La récurrence reste 30 jours dans la corbeille." }))) return;
@@ -3110,6 +3618,7 @@ async function faceIdCheck(c) {
 }
 let hiddenAt = 0;
 function showLock(auto) {
+  if (encOn()) return showEncLock(auto);
   const cfg = lockCfg();
   if (!cfg) return false;
   if (document.getElementById("lock")) return true;
@@ -3154,13 +3663,13 @@ function showLock(auto) {
 }
 async function forgotPin() {
   if (!(await ask({ title: "Code oublié", text: "Sans ton code, la seule solution est d'effacer toutes les données de cet appareil, puis de restaurer une sauvegarde iCloud. Écris EFFACER pour confirmer.", ok: "Tout effacer", typeToConfirm: "EFFACER" }))) return;
-  try { localStorage.removeItem(KEY); localStorage.removeItem(LOCK_KEY); } catch (e) {}
+  try { for (const k of [KEY, LOCK_KEY, ENC_KEY, ENC_CFG, AI_KEY]) localStorage.removeItem(k); } catch (e) {}
   try { await idbClear(); } catch (e) {}
   location.reload();
 }
 // Verrouille après 1 minute en arrière-plan, et cache l'écran dans le sélecteur d'applis.
 document.addEventListener("visibilitychange", () => {
-  if (!lockCfg()) return;
+  if (!lockCfg() && !encOn()) return;
   if (document.visibilityState === "hidden") { hiddenAt = Date.now(); document.body.classList.add("veiled"); }
   else {
     if (hiddenAt && Date.now() - hiddenAt > 60000) showLock(true);
@@ -3197,6 +3706,7 @@ function pinVerify(title, then) {
   });
 }
 function securityCard() {
+  if (encOn()) return h("section", { class: "card backup" }, h("div", { class: "card-head" }, h("h2", { text: "Verrouillage et chiffrement" })), encSection());
   const c = lockCfg();
   const card = h("section", { class: "card backup" }, h("div", { class: "card-head" }, h("h2", { text: "Verrouillage" })));
   if (!c) {
@@ -3217,6 +3727,7 @@ function securityCard() {
         h("button", { class: "btn", type: "button", text: "Verrouiller maintenant", onclick: () => showLock(false) }),
         h("button", { class: "btn danger", type: "button", text: "Désactiver le code", onclick: () => pinVerify("Désactiver le code", () => { setLockCfg(null); render("fade"); toast("Code désactivé"); }) })));
   }
+  card.append(h("h3", { class: "sub-h", text: "Chiffrement" }), encSection());
   card.append(h("p", { class: "hint", text: "Le code empêche quelqu'un qui a ton téléphone en main d'ouvrir tes comptes. Tes données ne sont sur aucun serveur : personne ne peut y accéder à distance. La protection de base reste le code de ton iPhone." }));
   return card;
 }
@@ -3246,13 +3757,20 @@ function scheduleCopy() {
   clearTimeout(copyTimer);
   copyTimer = setTimeout(async () => {
     try {
-      const json = JSON.stringify(data);
+      if (encOn() && !dek) return;
+      const json = encOn() ? JSON.stringify(await encJSON(data)) : JSON.stringify(data);
       await idbPut("latest", json);
       await idbPut("jour-" + todayISO(), json);
       const days = (await idbKeys()).map(String).filter((k) => k.startsWith("jour-")).sort();
       for (const k of days.slice(0, Math.max(0, days.length - 10))) await idbDel(k);
     } catch (e) {}
   }, 1200);
+}
+// Une copie peut être chiffrée (coffre activé) ou en clair (avant).
+async function readCopy(k) {
+  const o = JSON.parse(await idbGet(k));
+  if (o && o.iv && o.ct && !o.sections) return dek ? decJSON(o) : null;
+  return o;
 }
 function copiesCard() {
   const list = h("div", { class: "group flat" }, h("p", { class: "muted small", text: "Recherche des copies…" }));
@@ -3266,14 +3784,14 @@ function copiesCard() {
     const rows = [];
     for (const k of days) {
       let n = 0;
-      try { n = (JSON.parse(await idbGet(k)).ops || []).length; } catch (e) {}
+      try { n = ((await readCopy(k)) || {}).ops.length; } catch (e) {}
       const iso = k.slice(5);
       rows.push(h("div", { class: "row static" }, h("span", { class: "main" }, h("span", { class: "name", text: capFirst(dayName(dateOf(iso))) }),
         h("span", { class: "sub", text: `${n} opération${n > 1 ? "s" : ""}` })),
         h("button", { class: "link", type: "button", text: "Revenir à ce jour", onclick: async () => {
           if (!(await ask({ title: `Revenir au ${niceDate(iso)} ?`, text: "Tes données actuelles seront remplacées par cette copie. Fais une sauvegarde avant si tu as un doute.", ok: "Remplacer", danger: false, icon: "info" }))) return;
-          try { data = clean(JSON.parse(await idbGet(k))); loadBroken = false; save(); go("#/", "fade"); toast("Données du " + niceDate(iso) + " restaurées"); }
-          catch (e) { alert("Cette copie est illisible."); }
+          try { const o = await readCopy(k); if (!o) throw new Error("illisible"); data = clean(o); loadBroken = false; save(); go("#/", "fade"); toast("Données du " + niceDate(iso) + " restaurées"); }
+          catch (e) { toast("▼ Cette copie est illisible.", true); }
         } })));
     }
     list.replaceChildren(...rows);
@@ -4566,7 +5084,8 @@ addEventListener("hashchange", () => {
 // Démarrage : si le stockage principal est vide, l'appli reprend sa copie automatique ; puis le verrou s'il est activé.
 (async function boot() {
   try {
-    if (!localStorage.getItem(KEY)) {
+    if (encOn()) { /* coffre : rien en clair, on attend Face ID ou la clé de secours */ }
+    else if (!localStorage.getItem(KEY)) {
       const back = await idbGet("latest");
       if (back) { data = clean(JSON.parse(back)); applyRecurring(); save(); }
     } else scheduleCopy();
