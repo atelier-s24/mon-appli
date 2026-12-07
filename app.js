@@ -5,7 +5,7 @@
 // - le texte saisi n'est jamais injecté en HTML (on crée les éléments un par un, jamais innerHTML) ;
 // - tout ce qui est chargé (stockage ou import) est revérifié champ par champ.
 
-const VERSION = "5.0";
+const VERSION = "5.1";
 const KEY = "monAppli.data";
 const MAX_IMPORT_BYTES = 5 * 1024 * 1024;
 const MAX_CENTS = 10000000000; // 100 millions d'euros
@@ -19,7 +19,9 @@ const KINDS = {
   perso: { label: "Dépenses perso", hint: "Loyer, courses, abonnements : ce n'est pas une activité qui rapporte." },
 };
 // Taux URSSAF micro-entreprise 2026 (service-public.gouv.fr) : 12,3 % vente de marchandises, 21,2 % prestations BIC.
-const TAX_PRESETS = [["0", "Pas concerné"], ["12.3", "Vente de marchandises (12,3 %)"], ["21.2", "Services, livraison (21,2 %)"], ["custom", "Autre taux"]];
+// Corbeille : types d'éléments (défini ici car la lecture des données en a besoin dès le démarrage).
+const TRASH_KINDS = { op: "Opération", section: "Activité", goal: "Objectif", recurring: "Récurrent", event: "Rendez-vous", note: "Note", contrib: "Versement" };
+const TAX_PRESETS = [["0", "Pas concerné"], ["12.4", "Vente de marchandises (12,4 %)"], ["21.3", "Services, livraison (21,3 %)"], ["custom", "Autre taux"]];
 // Activités principales (protégées) : couleurs premium.
 const PREMIUM = {
   gold: { label: "Or", hex: "#B8901F", grad: "linear-gradient(135deg, #F7E7A1 0%, #D4AF37 45%, #9C7A1C 100%)" },
@@ -120,7 +122,7 @@ function clampNum(v, min, max, def, precision) {
 const okCents = (v) => { const c = Math.round(Number(v)); return Number.isFinite(c) && c > 0 && c <= MAX_CENTS ? c : null; };
 
 function clean(obj) {
-  const d = { v: 5, sections: [], ops: [], pending: [], recurring: [], goals: [], events: [], bankRules: [], bankSeen: [], notes: "", lastExport: null,
+  const d = { v: 6, sections: [], ops: [], pending: [], recurring: [], goals: [], events: [], bankRules: [], bankSeen: [], notesList: [], trash: [], notes: "", lastExport: null,
     settings: { savePct: 20, urssafFreq: "month", reinvestRevente: 30, reinvestService: 10 }, urssafPaid: [] };
   if (!obj || typeof obj !== "object") return d;
   d.notes = str(obj.notes, 20000);
@@ -139,7 +141,7 @@ function clean(obj) {
       if (!rates.length || rates[0].from > "2000-01-01") rates.unshift({ from: "2000-01-01", rate: rates.length ? 0 : clampNum(x.rate, 0, 50, 0, 10) });
       d.sections.push({ id: x.id, name, color: isColor(x.color) ? x.color : COLORS[0], notes: str(x.notes, 20000), pinned: x.pinned === true,
         kind: Object.keys(KINDS).includes(x.kind) ? x.kind : "service", rate: rates[rates.length - 1].rate, rates, reinvest: clampNum(x.reinvest, 0, 100, 0, 1),
-        premium: Object.keys(PREMIUM).includes(x.premium) ? x.premium : "", archived: x.archived === true });
+        premium: Object.keys(PREMIUM).includes(x.premium) ? x.premium : "", archived: x.archived === true, vl: [0, 1, 1.7, 2.2].includes(Number(x.vl)) ? Number(x.vl) : 0 });
     }
   }
   if (Array.isArray(obj.ops)) {
@@ -211,6 +213,33 @@ function clean(obj) {
       else if (r.act === "assign" && ids.has(r.sectionId) && TYPE_KEYS.includes(r.type)) d.bankRules.push({ key: str(r.key, 60), act: "assign", sectionId: r.sectionId, type: r.type });
     }
   }
+  // Notes : plusieurs par activité. Les anciennes notes (une par activité) sont reprises une fois.
+  const okTime = (v) => (typeof v === "string" && /^\d{4}-\d{2}-\d{2}T[\d:.]+Z$/.test(v) ? v : null);
+  const nowT = new Date().toISOString();
+  if (Array.isArray(obj.notesList)) {
+    const nIds = new Set();
+    for (const n of obj.notesList.slice(0, 3000)) {
+      if (!n || typeof n !== "object" || typeof n.body !== "string" || !n.body.trim()) continue;
+      const id = okId(n.id) && !nIds.has(n.id) ? n.id : uid();
+      nIds.add(id);
+      d.notesList.push({ id, sectionId: ids.has(n.sectionId) ? n.sectionId : "", body: str(n.body, 20000), created: okTime(n.created) || nowT, updated: okTime(n.updated) || nowT });
+    }
+  }
+  // Anciennes notes (une par activité, ou une sauvegarde d'avant) : reprises une seule fois, sans doublon.
+  const legacy = (sid, body) => { if (body.trim() && !d.notesList.some((n) => n.sectionId === sid && n.body === body)) d.notesList.push({ id: uid(), sectionId: sid, body, created: nowT, updated: nowT }); };
+  legacy("", d.notes);
+  for (const x of d.sections) legacy(x.id, x.notes);
+  d.notes = "";
+  for (const x of d.sections) x.notes = "";
+  // Corbeille : 30 jours, chaque élément est revérifié au moment où on le restaure.
+  if (Array.isArray(obj.trash)) {
+    const limit = Date.now() - 30 * 86400000;
+    for (const x of obj.trash.slice(0, 500)) {
+      if (!x || typeof x !== "object" || !Object.keys(TRASH_KINDS).includes(x.kind) || !okTime(x.at) || Date.parse(x.at) < limit) continue;
+      if (!x.item || typeof x.item !== "object") continue;
+      d.trash.push({ id: okId(x.id) ? x.id : uid(), kind: x.kind, at: x.at, label: str(x.label, 120), item: x.item, extra: x.extra && typeof x.extra === "object" ? x.extra : null });
+    }
+  }
   if (Array.isArray(obj.bankSeen)) d.bankSeen = obj.bankSeen.filter((x) => typeof x === "string" && x.length <= 120).slice(-20000);
   const st = obj.settings && typeof obj.settings === "object" ? obj.settings : {};
   // Règles de réinvestissement automatiques (ajustées avec le conseiller, pas par l'utilisateur).
@@ -225,13 +254,21 @@ function clean(obj) {
   }
   return d;
 }
+// Si les données enregistrées ne peuvent pas être lues, l'appli ne les écrase jamais : elle en garde une copie de secours
+// et refuse d'enregistrer par-dessus, jusqu'à une restauration.
+let loadBroken = false;
 function load() {
-  try { return clean(JSON.parse(localStorage.getItem(KEY))); }
-  catch (e) { return clean(null); }
+  let raw = null;
+  try { raw = localStorage.getItem(KEY); return clean(JSON.parse(raw)); }
+  catch (e) {
+    if (raw) { loadBroken = true; try { if (!localStorage.getItem(KEY + ".secours")) localStorage.setItem(KEY + ".secours", raw); } catch (e2) {} }
+    return clean(null);
+  }
 }
 let saveOk = true;
 function save() {
-  try { localStorage.setItem(KEY, JSON.stringify(data)); saveOk = true; scheduleCopy(); }
+  if (loadBroken) { saveOk = false; return false; }
+  try { localStorage.setItem(KEY, JSON.stringify(data)); saveOk = true; dataVer++; scheduleCopy(); }
   catch (e) { saveOk = false; }
   return saveOk;
 }
@@ -281,7 +318,7 @@ const savedOf = (g) => g.contribs.reduce((a, c) => a + c.cents, 0);
 // Taux URSSAF d'une activité : à une date donnée (historique), sinon le taux actuel.
 const rateOf = (id, iso) => { const x = sectionById(id); return x ? (iso ? rateAt(x, iso) : x.rate) : 0; };
 // Réserve URSSAF : taux en vigueur à la date de chaque revenu, appliqué à ce qui est encaissé.
-const urssafOf = (ops) => Math.round(ops.reduce((a, o) => a + (o.type === "rev" ? (o.cents * rateOf(o.sectionId, o.date)) / 100 : 0), 0));
+const urssafOf = (ops) => Math.round(ops.reduce((a, o) => a + (o.type === "rev" ? (o.cents * (rateOf(o.sectionId, o.date) + vlOf(o.sectionId))) / 100 : 0), 0));
 const payLabel = (p) => (p ? PAYS[p] : "");
 const pctText = (n) => String(n).replace(".", ",") + " %";
 
@@ -381,24 +418,32 @@ function countUp(el, target) {
   };
   requestAnimationFrame(step);
 }
+let heroOpen = false;
 function heroBlock(scopeOps) {
-  const t = totals(scopeOps.filter(inPeriod));
+  const ops = scopeOps.filter(inPeriod);
+  const t = totals(ops), urs = urssafOf(ops), net = t.net - urs;
   const r = prevSameRange();
-  const p = r ? totals(between(scopeOps, r.from, r.to)) : null;
+  const pOps = r ? between(scopeOps, r.from, r.to) : null;
+  const p = pOps ? totals(pOps) : null;
+  const pNet = pOps ? p.net - urssafOf(pOps) : null;
   const full = prevFullRange();
-  const pf = full ? totals(between(scopeOps, full.from, full.to)) : null;
+  const fOps = full ? between(scopeOps, full.from, full.to) : null;
   const value = h("span", { class: "num-val", text: signed(lastHero) });
-  countUp(value, t.net);
+  countUp(value, net);
+  // Le détail (période précédente, comparaison, URSSAF) s'ouvre en touchant le montant.
+  const sub = h("div", { class: "hero-sub", hidden: !heroOpen },
+    fOps ? h("span", { class: "prev num", text: `${full.name} : ${signed(pocketOf(fOps))}` }) : null,
+    p ? deltaChip(net, pNet, true, r.label) : null,
+    urs ? h("span", { class: "prev num", text: `Avant URSSAF : ${signed(t.net)}, URSSAF : −${money(urs)}` }) : null);
+  const big = h("p", { class: "big num " + tone(net), role: "button", tabindex: "0", "aria-expanded": String(heroOpen), "aria-label": signed(net) + ", toucher pour comparer" },
+    net ? h("span", { class: "arrow", "aria-hidden": "true", text: net > 0 ? "▲" : "▼" }) : null, value);
+  const toggle = () => { heroOpen = !heroOpen; sub.hidden = !heroOpen; big.setAttribute("aria-expanded", String(heroOpen)); };
+  big.addEventListener("click", toggle);
+  big.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(); } });
   return [
-    h("div", { class: "hero" },
-      h("p", { class: "what", text: (t.net >= 0 ? "Bénéfice " : "Perte ") + periodText() }),
-      h("p", { class: "big num " + tone(t.net), "aria-label": signed(t.net) },
-        t.net ? h("span", { class: "arrow", "aria-hidden": "true", text: t.net > 0 ? "▲" : "▼" }) : null, value),
-      h("div", { class: "hero-sub" },
-        pf ? h("span", { class: "prev num", text: `${full.name} : ${signed(pf.net)}` }) : null,
-        p ? deltaChip(t.net, p.net, true, r.label) : null)),
+    h("div", { class: "hero" }, h("p", { class: "what", text: "Net " + periodText() }), big, sub),
     h("div", { class: "tiles" },
-      tile("rev", "Revenus", t.rev, p && p.rev, true, t.net - urssafOf(scopeOps.filter(inPeriod))),
+      tile("rev", "Revenus", t.rev, p && p.rev, true),
       tile("dep", "Dépenses", t.dep, p && p.dep, false),
       tile("inv", "Investi", t.inv, p && p.inv, null)),
   ];
@@ -545,17 +590,6 @@ function calendarBlock(ops, pend) {
 }
 
 // ---------- Notes ----------
-function notesBlock(getter, setter, label) {
-  const status = h("p", { class: "saved", "aria-live": "polite" });
-  let timer;
-  const ta = h("textarea", { class: "notes", maxlength: "20000", "aria-label": label || "Notes",
-    placeholder: "Tes idées, objectifs, choses à retenir…", value: getter() });
-  ta.addEventListener("input", () => {
-    clearTimeout(timer);
-    timer = setTimeout(() => { setter(ta.value); status.textContent = save() ? "Enregistré sur cet appareil" : "Impossible d'enregistrer : stockage plein ou bloqué"; }, 400);
-  });
-  return [label ? h("h2", { class: "sec", text: label }) : null, h("div", { class: "notes-card" }, ta), status];
-}
 
 // ---------- Sauvegarde : rappel discret ----------
 function daysSince(iso) { return iso ? Math.floor((Date.now() - dateOf(iso).getTime()) / 86400000) : null; }
@@ -569,14 +603,14 @@ function backupBanner() {
 }
 
 // ---------- Menu et navigation ----------
-// Adresses : #/ tableau de bord, #/activites, #/operations, #/calendrier, #/objectifs, #/notes, #/analyse,
+// Adresses : #/ dashboard, #/activites, #/recurrent, #/calendrier, #/objectifs, #/notes, #/analyse,
 // #/sauvegarde, #/a/<id>/<onglet> pour une activité (resume, jours, operations, notes).
 const ACT_TABS = [["resume", "Résumé"], ["jours", "Jour par jour"], ["operations", "Opérations"], ["notes", "Notes"]];
-const PAGES = ["activites", "operations", "recurrent", "calendrier", "objectifs", "urssaf", "notes", "analyse", "sauvegarde"];
+const PAGES = ["activites", "recurrent", "calendrier", "objectifs", "urssaf", "notes", "analyse", "sauvegarde", "corbeille"];
 function currentRoute() { return routeOf(location.hash); }
 const actHref = (sec, tab) => "#/a/" + encodeURIComponent(sec.id) + (tab && tab !== "resume" ? "/" + tab : "");
 let navDir = "fade";
-function go(hash, dir) { navDir = dir || "fade"; if (location.hash === hash) render(navDir); else location.hash = hash; }
+function go(hash, dir) { navDir = dir || "fade"; navTo(hash); }
 
 const menu = document.getElementById("menu");
 // Le Dashboard : l'entrée principale, avec le résultat du mois.
@@ -657,17 +691,20 @@ function dashView() {
 function activitiesView() {
   const view = [...pageHeader("Activités"), periodControl()];
   if (liveSecs().length === 0) { view.push(firstActivityCard()); if (archivedSecs().length) view.push(archBtn()); return view; }
-  view.push(h("div", { class: "group" }, liveSecs().map((sec) => {
-    const t = totals(opsOf(sec.id).filter(inPeriod));
-    return activityButton(sec, "row", [
-      secDot(sec),
-      h("span", { class: "main" }, h("span", { class: "name" }, sec.name, sec.pinned ? pinIcon() : null),
-        h("span", { class: "sub num", text: KINDS[sec.kind].label + (sec.rate ? `, URSSAF ${pctText(sec.rate)}` : "") })),
-      h("span", { class: "amt num " + tone(t.net), text: arrowOf(t.net) + signed(t.net) }),
-      h("span", { class: "chev", "aria-hidden": "true", text: "›" })]);
-  })));
-  view.push(h("p", { class: "foot", text: "Appui long sur une activité, puis relâche : épingler, ajouter une opération, modifier, supprimer." }));
-  view.push(h("a", { class: "all-ops", href: "#/operations", text: "Voir toutes les opérations ›" }));
+  const list = h("div", { class: "group reo" }, liveSecs().map((sec) => {
+    const ops = opsOf(sec.id).filter(inPeriod), net = pocketOf(ops);
+    return h("div", { class: "reo-row", "data-id": sec.id },
+      h("button", { type: "button", class: "reo-handle", "aria-label": `Déplacer ${sec.name} (flèches haut et bas)` }, barsIcon()),
+      activityButton(sec, "row", [
+        secDot(sec),
+        h("span", { class: "main" }, h("span", { class: "name" }, sec.name, sec.pinned ? pinIcon() : null),
+          h("span", { class: "sub num", text: KINDS[sec.kind].label + (sec.rate ? `, URSSAF ${pctText(sec.rate + (sec.vl || 0))}` : "") })),
+        h("span", { class: "amt num " + tone(net), text: arrowOf(net) + signed(net) }),
+        h("span", { class: "chev", "aria-hidden": "true", text: "›" })]));
+  }));
+  reorderable(list);
+  view.push(list);
+  view.push(tip("info", "Astuces", "Les activités épinglées passent en premier. Tire les trois barres pour changer l'ordre. Appui long sur une activité pour ses options : épingler, ajouter une opération, modifier, archiver, supprimer."));
   view.push(h("button", { class: "add-act", type: "button", text: "Ajouter une activité", onclick: () => sectionSheet() }));
   view.push(archBtn());
   view.push(fab(null));
@@ -676,20 +713,6 @@ function activitiesView() {
 
 // ---------- Opérations (toutes activités) ----------
 let opsFilter = "all";
-function operationsView() {
-  const view = [...pageHeader("Opérations"), pendingChip(null)];
-  if (data.sections.length === 0) { view.push(firstActivityCard()); return view; }
-  if (opsFilter !== "all" && !sectionById(opsFilter)) opsFilter = "all";
-  view.push(periodControl());
-  view.push(h("div", { class: "chips", role: "group", "aria-label": "Filtrer par activité" },
-    h("button", { type: "button", class: "chip", "aria-pressed": String(opsFilter === "all"), text: "Toutes", onclick: () => { opsFilter = "all"; render("fade"); } }),
-    liveSecs().map((sec) => h("button", { type: "button", class: "chip", "aria-pressed": String(opsFilter === sec.id),
-      onclick: () => { opsFilter = sec.id; render("fade"); } }, secDot(sec, "sw"), sec.name))));
-  const scope = opsFilter === "all" ? data.ops : opsOf(opsFilter);
-  view.push(...opsList(scope, opsFilter === "all" ? null : opsFilter, opsFilter === "all"));
-  view.push(fab(opsFilter === "all" ? null : opsFilter));
-  return view;
-}
 function opsList(all, presetId, showSection) {
   const ops = all.filter(inPeriod);
   if (ops.length === 0) {
@@ -753,7 +776,7 @@ function goalsView() {
   const out = h("strong", { class: "num", text: data.settings.savePct + " %" });
   range.addEventListener("input", () => { out.textContent = range.value + " %"; });
   range.addEventListener("change", () => { data.settings.savePct = clampNum(range.value, 0, 100, 20, 1); save(); toast("Part d'épargne : " + data.settings.savePct + " %"); });
-  const view = [...pageHeader("Objectifs"), h("p", { class: "lead", text: "Fixe un montant et une date : l'appli calcule ce que tu dois mettre de côté sur chaque bénéfice pour chaque objectif." }),
+  const view = [...pageHeader("Objectifs"), h("p", { class: "lead", text: "Un montant, une date : l'appli calcule la part de chaque bénéfice à mettre de côté." }),
     goalPlanCard()];
   if (!data.goals.length) {
     view.push(h("div", { class: "empty" },
@@ -772,10 +795,10 @@ function goalsView() {
       : st.saved >= st.expected ? h("p", { class: "gain g-status", text: "▲ En avance sur ton rythme." })
       : h("p", { class: "loss g-status", text: `▼ En retard de ${money(st.expected - st.saved)} sur ton rythme.` });
     const card = h("section", { class: "card goal" },
-      h("div", { class: "card-head" }, h("h2", null, colorDot(g.color), " ", g.name),
+      h("div", { class: "card-head" }, h("h2", null, goalDot(g), " ", g.name),
         h("button", { class: "link", type: "button", text: "Modifier", onclick: () => goalSheet(g) })),
       h("p", { class: "g-amount num" }, h("strong", { text: money(st.saved) }), ` sur ${money(g.target)}`),
-      progress(st.pct, done),
+      goalProgress(g, st.pct, done),
       h("div", { class: "scale num" }, h("span", { text: st.pct + " %" }), h("span", { text: "d'ici le " + longDate(g.deadline) })),
       done || st.days < 0 ? null : h("p", { class: "g-need" }, "Mets de côté ", h("strong", { class: "num", text: money(st.perMonth) }), ` par mois pendant ${st.months} mois.`),
       done || st.days < 0 ? null : goalPerProfit(g),
@@ -786,29 +809,21 @@ function goalsView() {
   view.push(h("p", { class: "lead num", text: `Au total, tes objectifs demandent ${money(monthly)} par mois.` }));
   view.push(h("button", { class: "add-act", type: "button", text: "Nouvel objectif", onclick: () => goalSheet() }));
   view.push(h("section", { class: "card" }, h("div", { class: "field" }, h("span", { text: "Épargne minimum sur ce qui te reste (même sans objectif)" }), h("div", { class: "range" }, range, out)),
-    h("p", { class: "hint", text: "Si tes objectifs demandent moins, l'appli met quand même cette part de côté dans « Ce que tu peux garder »." })));
+    tip("info", "À quoi ça sert", "Si tes objectifs demandent moins, l'appli met quand même cette part de côté dans Gestion.")));
   return view;
 }
 
+function goalProgress(g, pct, done) {
+  const el = progress(pct, done);
+  el.querySelector("span").style.background = goalGrad(g.color);
+  return el;
+}
 function goalPerProfit(g) {
   const parts = goalSplit(10000), x = parts.find((p) => p.g.id === g.id);
   return x ? h("p", { class: "g-per" }, "Sur chaque bénéfice de 100 € : ", h("strong", { class: "num", text: money(x.cents) })) : null;
 }
 
 // ---------- Notes ----------
-function notesView() {
-  const view = [...pageHeader("Notes"), ...notesBlock(() => data.notes, (v) => { data.notes = v; }, "Notes générales")];
-  if (data.sections.length) {
-    view.push(h("h2", { class: "sec", text: "Notes par activité" }));
-    view.push(h("div", { class: "group" }, liveSecs().map((sec) => {
-      const first = (sec.notes || "").split("\n").find((l) => l.trim()) || "Aucune note pour l'instant";
-      return h("a", { class: "row", href: actHref(sec, "notes") }, secDot(sec),
-        h("span", { class: "main" }, h("span", { class: "name", text: sec.name }), h("span", { class: "sub", text: first.slice(0, 80) })),
-        h("span", { class: "chev", "aria-hidden": "true", text: "›" }));
-    })));
-  }
-  return view;
-}
 
 // ---------- Analyse (à part) ----------
 function monthsBack(n, skipCurrent) {
@@ -826,9 +841,6 @@ function avgOver(ops, months) {
   return t;
 }
 // Données envoyées au conseiller, notes comprises, pour qu'il comprenne ton contexte.
-function advisorPayload() {
-  return JSON.stringify({ app: "monAppli", version: VERSION, exporteLe: new Date().toISOString(), data });
-}
 function summaryText() {
   const months = monthsBack(6, false).reverse();
   const lines = ["Résumé de mes comptes (appli Mes comptes), en euros :"];
@@ -849,7 +861,7 @@ function summaryText() {
   }
   if (data.recurring.length) {
     lines.push("\nOpérations récurrentes :");
-    for (const r of data.recurring) lines.push(`- ${r.label} : ${TYPE_LABEL[r.type].toLowerCase()} de ${money(r.cents)}, ${FREQS[r.freq].toLowerCase()}${r.paused ? " (en pause)" : ""}`);
+    for (const r of data.recurring) lines.push(`- ${recName(r)} : ${TYPE_LABEL[r.type].toLowerCase()} de ${money(r.cents)}, ${FREQS[r.freq].toLowerCase()}${r.paused ? " (en pause)" : ""}`);
   }
   lines.push("\nMa question : ");
   return lines.join("\n");
@@ -913,6 +925,7 @@ function analysisView() {
 function backupView() {
   return [...pageHeader("Réglages et sauvegarde"),
     securityCard(),
+    h("a", { class: "arch-btn trash-link", href: "#/corbeille" }, trashIcon(20), h("span", { text: "Corbeille" }), h("span", { class: "arch-count", text: String(data.trash.length) })),
     bankCard(),
     h("section", { class: "card backup" },
       h("div", { class: "card-head" }, h("h2", { text: "Sauvegarde dans iCloud" })),
@@ -951,8 +964,8 @@ function activityView(sec, tab) {
     if (sec.kind !== "perso") view.push(repartitionBlock(all), verdictBlock(all));
   } else if (tab === "jours") view.push(calendarBlock(all, pendingList(sec.id)));
   else if (tab === "operations") view.push(periodControl(), ...opsList(all, sec.id, false));
-  else view.push(...notesBlock(() => sec.notes, (v) => { sec.notes = v; }, null));
-  if (tab !== "notes") view.push(fab(sec.id));
+  else view.push(...activityNotes(sec));
+  view.push(fab(sec.id));
   return view;
 }
 
@@ -1020,19 +1033,24 @@ function actionSheet(sec) {
     act(sec.premium ? "Supprimer (activité protégée)" : "Supprimer l'activité", () => deleteSection(sec), "danger"),
     act("Annuler", () => {}, "cancel")));
 }
-function deleteSection(sec) {
+async function deleteSection(sec) {
   const n = opsOf(sec.id).length;
+  const what = `${n} opération${n > 1 ? "s" : ""}`;
   if (sec.premium) {
-    if (!confirm(`Veux-tu réellement supprimer « ${sec.name} » ? C'est une activité principale protégée.`)) return;
-    if (!confirm(`Es-tu vraiment sûr ? Ses ${n} opération${n > 1 ? "s" : ""} seront définitivement perdues, sauf si tu as une sauvegarde.`)) return;
-  } else if (!confirm(`Supprimer « ${sec.name} » et ses ${n} opération${n > 1 ? "s" : ""} ? C'est définitif, sauf si tu as une sauvegarde.`)) return;
+    if (!(await ask({ title: `Supprimer « ${sec.name} » ?`, text: "C'est une activité principale protégée." }))) return;
+    if (!(await ask({ title: "Vraiment sûr ?", text: `L'activité et ses ${what} iront dans la corbeille (30 jours).`, ok: "Oui, supprimer" }))) return;
+  } else if (!(await ask({ title: `Supprimer « ${sec.name} » ?`, text: `L'activité et ses ${what} restent 30 jours dans la corbeille.` }))) return;
+  const entry = trashPut("section", sec, sec.name, { ops: data.ops.filter((x) => x.sectionId === sec.id), pending: data.pending.filter((x) => x.sectionId === sec.id),
+    recurring: data.recurring.filter((x) => x.sectionId === sec.id), notes: data.notesList.filter((x) => x.sectionId === sec.id) });
   data.sections = data.sections.filter((x) => x.id !== sec.id);
   data.ops = data.ops.filter((x) => x.sectionId !== sec.id);
   data.pending = data.pending.filter((x) => x.sectionId !== sec.id);
   data.recurring = data.recurring.filter((x) => x.sectionId !== sec.id);
-  save(); closeSheet(); toast("Activité supprimée");
+  data.notesList = data.notesList.filter((x) => x.sectionId !== sec.id);
+  closeSheet(); if (menu.open) menu.close();
   const r = currentRoute();
-  if (r.page === "act") go("#/activites", "right"); else render("fade");
+  if (r.page === "act") { navDir = "right"; location.replace("#/activites"); }
+  trashed(entry, "Activité supprimée");
 }
 
 // ---------- Ce que tu peux garder ----------
@@ -1070,25 +1088,29 @@ function repartitionBlock(scopeOps) {
     line(needs ? "Autres dépenses et investissements" : "Dépenses et investissements", (t.dep + t.inv - needs ? "−" : "") + money(t.dep + t.inv - needs)),
     urs ? line(`Réserve URSSAF (${ursNames.join(", ")})`, "−" + money(urs)) : null,
     h("div", { class: "an-total" }, h("span", { text: "Reste à toi" }), h("strong", { class: "num " + tone(left), text: arrowOf(left) + signed(left) })));
-  const card = h("section", { class: "card rep" }, h("div", { class: "card-head" }, h("h2", { text: "Ce que tu peux garder" })), rows);
+  const card = h("section", { class: "card rep" }, h("div", { class: "card-head" }, h("h2", { text: "Gestion" })), rows);
   if (left <= 0) {
-    card.append(h("p", { class: "loss small", text: `▼ Rien à répartir ${periodText()} : tes sorties${urs ? " et la réserve URSSAF" : ""} dépassent ce que tu as encaissé.` }));
+    card.append(h("p", { class: "loss small", text: `▼ Rien à répartir ${periodText()}.` }));
     return card;
   }
-  const saveSub = goalSum > minSave && split.length ? "pour " + split.map((x) => `${x.g.name} ${money(x.cents)}`).join(", ") : `${data.settings.savePct} % de ce qui reste`;
-  const parts = [["reinv", "À réinvestir", reinv, reNames.join(", ")], ["save", "À épargner", saveAmt, saveSub], ["spend", "Tu peux dépenser", spend, ""]].filter((x) => x[2] > 0);
-  card.append(h("div", { class: "split", "aria-hidden": "true" }, parts.map(([k, , v]) => { const sp = h("span", { class: "sp-" + k }); sp.style.flexGrow = String(v); return sp; })));
-  card.append(h("div", { class: "split-legend" }, parts.map(([k, label, v, sub]) =>
-    h("div", { class: "sl" }, h("span", { class: "sl-dot sp-" + k, "aria-hidden": "true" }), h("span", { class: "sl-lab" }, label, sub ? h("small", { text: sub }) : null),
+  // L'épargne suit les objectifs, chacun dans sa couleur ; le reste de l'épargne est « libre ».
+  const goalParts = split.map((x) => ["goal", x.g.name, x.cents, "Objectif", goalGrad(x.g.color)]);
+  const free = Math.max(0, saveAmt - goalSum);
+  const parts = [["reinv", "À réinvestir", reinv, reNames.join(", ")], ...goalParts, ["save", goalParts.length ? "Épargne libre" : "À épargner", free, goalParts.length ? "" : `${data.settings.savePct} % de ce qui reste`],
+    ["spend", "Tu peux dépenser", spend, ""]].filter((x) => x[2] > 0);
+  const paintSeg = (el, k, bg) => { if (k === "goal") el.style.background = bg; return el; };
+  card.append(h("div", { class: "split", "aria-hidden": "true" }, parts.map(([k, , v, , bg]) => { const sp = paintSeg(h("span", { class: "sp-" + k }), k, bg); sp.style.flexGrow = String(v); return sp; })));
+  card.append(h("div", { class: "split-legend" }, parts.map(([k, label, v, sub, bg]) =>
+    h("div", { class: "sl" }, paintSeg(h("span", { class: "sl-dot sp-" + k, "aria-hidden": "true" }), k, bg), h("span", { class: "sl-lab" }, label, sub ? h("small", { text: sub }) : null),
       h("strong", { class: "num" + (k === "spend" ? " gain" : ""), text: money(v) })))));
-  if (goalSum >= base && base > 0) card.append(h("p", { class: "loss small", text: "▼ Tes objectifs demandent tout ce qui te reste : rien à dépenser à ce rythme. Repousse une date ou baisse un montant dans Objectifs." }));
+  if (goalSum >= base && base > 0) card.append(tip("warn", "Objectifs trop lourds", "Tes objectifs demandent tout ce qui te reste : rien à dépenser à ce rythme. Repousse une date ou baisse un montant dans Objectifs."));
   if (t.rev > 0) {
     const per = (v) => Math.round((Math.max(0, v) / t.rev) * 100);
     const bits = [urs ? `${per(urs)} € d'URSSAF` : "", t.dep + t.inv ? `${per(t.dep + t.inv)} € de frais` : "", reinv ? `${per(reinv)} € à réinvestir` : "",
       saveAmt ? `${per(saveAmt)} € d'épargne` : "", `${per(spend)} € pour toi`].filter(Boolean);
     card.append(h("p", { class: "per100", text: "Sur 100 € encaissés : " + bits.join(", ") + "." }));
   }
-  card.append(h("p", { class: "hint rules", text: `Règles automatiques : ${data.settings.reinvestRevente} % du bénéfice d'achat-revente et ${data.settings.reinvestService} % de celui des services sont réinvestis. L'épargne suit tes objectifs (au moins ${data.settings.savePct} % de ce qui reste).` }));
+  card.append(tip("info", "Règles de calcul", `${data.settings.reinvestRevente} % du bénéfice d'achat-revente et ${data.settings.reinvestService} % de celui des services sont réinvestis. L'épargne suit tes objectifs, avec au moins ${data.settings.savePct} % de ce qui reste.`));
   return card;
 }
 
@@ -1121,9 +1143,10 @@ function pendingSheet(secId) {
           h("span", { class: "pend-btns" },
             h("button", { type: "button", class: "btn primary small-btn", text: "Reçu", onclick: () => receiveSheet(p, secId) }),
             h("button", { type: "button", class: "btn small-btn", text: "Modifier", onclick: () => opSheet(p) }),
-            h("button", { type: "button", class: "btn danger small-btn", text: "Annulé", onclick: () => {
-              if (!confirm("Cette opération n'aura pas lieu (vente annulée, litige perdu…) ? Elle sera retirée.")) return;
-              data.pending = data.pending.filter((x) => x !== p); save(); render("fade"); toast("Opération retirée"); pendingSheet(secId);
+            h("button", { type: "button", class: "btn danger small-btn", text: "Annulé", onclick: async () => {
+              if (!(await ask({ title: "Cette opération n'aura pas lieu ?", text: "Vente annulée, litige perdu… Elle part dans la corbeille.", ok: "Retirer" }))) return;
+              const entry = trashPut("op", p, (p.label || "Opération") + " " + money(p.cents), { pending: true });
+              data.pending = data.pending.filter((x) => x !== p); closeSheet(); trashed(entry, "Opération retirée");
             } }))),
         h("span", { class: "amt num", text: money(p.cents) }));
     })),
@@ -1162,40 +1185,13 @@ function paySelect(value) {
 
 // ---------- Récurrent : abonnements, loyer, salaire… ----------
 const monthlyEq = (r) => (r.freq === "week" ? Math.round((r.cents * 52) / 12) : r.freq === "year" ? Math.round(r.cents / 12) : r.cents);
-function recurringView() {
-  const view = [...pageHeader("Récurrent"), h("p", { class: "lead", text: "Abonnements, loyer, forfait, salaire… Ajoute-les une fois : ils s'enregistrent tout seuls à chaque échéance." })];
-  if (!data.sections.length) { view.push(firstActivityCard()); return view; }
-  if (!data.recurring.length) {
-    view.push(h("div", { class: "empty" }, h("p", { text: "Rien pour l'instant. Astuce : crée une activité « Dépenses perso » pour ton loyer et tes abonnements." }),
-      h("button", { class: "btn primary", type: "button", text: "Ajouter une opération récurrente", onclick: () => recurringSheet() })));
-    return view;
-  }
-  const active = data.recurring.filter((r) => !r.paused);
-  const out = active.filter((r) => r.type !== "rev").reduce((a, r) => a + monthlyEq(r), 0);
-  const inn = active.filter((r) => r.type === "rev").reduce((a, r) => a + monthlyEq(r), 0);
-  const outNeed = active.filter((r) => r.type !== "rev" && r.need).reduce((a, r) => a + monthlyEq(r), 0);
-  view.push(h("div", { class: "tiles two" },
-    h("div", { class: "tile" }, h("div", { class: "lab", text: "Sorties fixes" }), h("div", { class: "val num loss", text: "−" + money(out) }), h("span", { class: "delta flat", text: outNeed ? `par mois, dont ${money(outNeed)} obligatoires` : "par mois" })),
-    h("div", { class: "tile" }, h("div", { class: "lab", text: "Entrées fixes" }), h("div", { class: "val num gain", text: "+" + money(inn) }), h("span", { class: "delta flat", text: "par mois" }))));
-  view.push(h("div", { class: "group" }, [...data.recurring].sort((a, b) => (a.next < b.next ? -1 : 1)).map((r) => {
-    const sec = sectionById(r.sectionId);
-    const sign = r.type === "rev" ? r.cents : -r.cents;
-    return h("button", { type: "button", class: "row" + (r.paused ? " paused" : ""), onclick: () => recurringSheet(r) },
-      sec ? secDot(sec) : null,
-      h("span", { class: "main" }, h("span", { class: "name" }, r.need ? h("span", { class: "tag tag-need", text: "Obligatoire" }) : null, r.label || (sec ? sec.name : "")),
-        h("span", { class: "sub", text: r.paused ? "En pause" : `${FREQS[r.freq]}, prochaine le ${niceDate(r.next)}` })),
-      h("span", { class: "amt num " + (r.type === "inv" ? "" : tone(sign)), text: signed(sign) }));
-  })));
-  view.push(h("button", { class: "add-act", type: "button", text: "Ajouter une opération récurrente", onclick: () => recurringSheet() }));
-  return view;
-}
-function recurringSheet(r) {
+function recurringSheet(r, presetSec) {
   const editing = !!r;
   const err = h("p", { class: "err", role: "alert" });
   const amount = h("input", { class: "amount num", inputmode: "decimal", autocomplete: "off", placeholder: "0,00 €", "aria-label": "Montant en euros", value: r ? amountText(r.cents) : "" });
   const typeName = "rt-" + uid();
   const perso = liveSecs().find((x) => x.kind === "perso");
-  const sid = r ? r.sectionId : (perso || liveSecs()[0] || data.sections[0]).id;
+  const sid = r ? r.sectionId : (presetSec && sectionById(presetSec) ? presetSec : (perso || liveSecs()[0] || data.sections[0]).id);
   const types = h("div", { class: "types", role: "radiogroup", "aria-label": "Type" },
     TYPE_KEYS.map((k) => h("label", null, h("input", { type: "radio", name: typeName, value: k, checked: (r ? r.type : "dep") === k }), h("span", { text: k === "inv" ? "Investi" : TYPE_LABEL[k] }))));
   const select = h("select", { "aria-label": "Activité" }, liveSecs().filter((x) => true).concat(r && sectionById(r.sectionId) && sectionById(r.sectionId).archived ? [sectionById(r.sectionId)] : []).map((x) => h("option", { value: x.id, text: x.name })));
@@ -1211,22 +1207,22 @@ function recurringSheet(r) {
     h("h2", { id: "sheet-title", text: editing ? "Modifier l'opération récurrente" : "Opération récurrente" }),
     types,
     h("label", { class: "field" }, h("span", { text: "Montant" }), amount), err,
-    h("label", { class: "field" }, h("span", { text: "Description" }), label),
     h("label", { class: "field" }, h("span", { text: "Activité" }), select),
+    h("label", { class: "field" }, h("span", { text: "Description (facultatif)" }), label),
     h("label", { class: "field" }, h("span", { text: "Fréquence" }), freq),
     h("label", { class: "field" }, h("span", { text: editing ? "Prochaine échéance" : "Première échéance" }), next),
     needWrap,
     editing ? h("label", { class: "check" }, paused, h("span", { text: "Mettre en pause" })) : null,
-    sheetButtons(editing ? "Enregistrer" : "Ajouter", editing ? h("button", { class: "btn danger", type: "button", text: "Supprimer", onclick: () => {
-      if (!confirm("Supprimer cette opération récurrente ? Les opérations déjà enregistrées restent.")) return;
-      data.recurring = data.recurring.filter((x) => x !== r); save(); closeSheet(); render("fade"); toast("Opération récurrente supprimée");
+    sheetButtons(editing ? "Enregistrer" : "Ajouter", editing ? h("button", { class: "btn danger", type: "button", text: "Supprimer", onclick: async () => {
+      if (!(await ask({ title: "Supprimer cette récurrence ?", text: "Les opérations déjà enregistrées restent. La récurrence reste 30 jours dans la corbeille." }))) return;
+      const entry = trashPut("recurring", r, recName(r));
+      data.recurring = data.recurring.filter((x) => x !== r); closeSheet(); trashed(entry, "Récurrence supprimée");
     } }) : null));
   form.addEventListener("submit", (e) => {
     e.preventDefault();
     const c = parseAmount(amount.value);
     if (c === null) { err.textContent = "Indique un montant supérieur à 0."; amount.focus(); return; }
     if (!isDate(next.value)) { err.textContent = "Choisis une date d'échéance."; return; }
-    if (!label.value.trim()) { err.textContent = "Donne une description, par exemple « Loyer »."; label.focus(); return; }
     const checked = form.querySelector("input[type=radio]:checked");
     const fields = { sectionId: select.value, type: checked && TYPE_KEYS.includes(checked.value) ? checked.value : "dep", cents: c,
       freq: Object.keys(FREQS).includes(freq.value) ? freq.value : "month", next: next.value, day: Number(next.value.slice(8)), label: label.value.trim().slice(0, 80), paused: paused.checked };
@@ -1291,8 +1287,8 @@ function urssafView() {
         h("span", { class: "main" }, h("span", { class: "name", text: x.r.name }),
           h("span", { class: "sub num", text: `Encaissé ${money(x.ca)}, cotisations estimées ${money(x.est)}` })),
         x.k === curKey ? h("span", { class: "urs-st muted", text: "En cours" })
-          : done ? h("button", { type: "button", class: "link urs-paid", text: `Payé ${money(x.paid)} ✓`, onclick: () => {
-            if (!confirm("Annuler l'enregistrement de ce paiement ?")) return;
+          : done ? h("button", { type: "button", class: "link urs-paid", text: `Payé ${money(x.paid)} ✓`, onclick: async () => {
+            if (!(await ask({ title: "Annuler ce paiement ?", text: "La période repassera « à payer ».", ok: "Annuler le paiement" }))) return;
             data.urssafPaid = data.urssafPaid.filter((u) => u.period !== x.k); save(); render("fade");
           } })
           : h("button", { type: "button", class: "btn small-btn primary", text: "J'ai payé", onclick: () => urssafPaySheet(x) }));
@@ -1357,14 +1353,16 @@ function exportCSV() {
 }
 
 // ---------- Activités archivées ----------
-const liveSecs = () => data.sections.filter((x) => !x.archived);
+// Activités en cours : les épinglées d'abord, puis les autres, dans l'ordre choisi.
+const liveSecs = () => { const l = data.sections.filter((x) => !x.archived); return l.filter((x) => x.pinned).concat(l.filter((x) => !x.pinned)); };
 const archivedSecs = () => data.sections.filter((x) => x.archived);
-function archiveSection(sec) {
+async function archiveSection(sec) {
+  if (!(await ask({ title: `Archiver « ${sec.name} » ?`, text: "Elle disparaît de tes listes, son historique est gardé. Tu peux la relancer quand tu veux.", ok: "Archiver", danger: false, icon: "box" }))) return;
   sec.archived = true;
   save(); closeSheet(); if (menu.open) menu.close();
-  toast(`${sec.name} est archivée`);
   const r = currentRoute();
   if (r.page === "act" && r.sec.id === sec.id) go("#/activites", "right"); else render("fade");
+  toast(`${sec.name} est archivée`, false, { label: "Annuler", fn: () => { sec.archived = false; save(); render("fade"); } });
 }
 function reviveSection(sec) {
   sec.archived = false;
@@ -1491,7 +1489,7 @@ function forecastBlock() {
       return h("p", { class: (ok ? "gain" : "loss") + " small", text: `${ok ? "▲" : "▼"} ${g.name} : à ce rythme (${money(monthly)} épargnés par mois), atteint vers ${MONTHS_LONG[when.m]} ${when.y}, pour une échéance le ${longDate(g.deadline)}.` });
     })));
   }
-  card.append(h("p", { class: "hint", text: "Estimation, forcément imparfaite : elle prolonge ta tendance selon le type de chaque activité. Elle devient plus juste à mesure que tu saisis tes opérations." }));
+  card.append(tip("info", "Fiabilité", "Estimation, forcément imparfaite : elle prolonge ta tendance selon le type de chaque activité. Elle devient plus juste à mesure que tu saisis tes opérations."));
   return card;
 }
 
@@ -1513,8 +1511,76 @@ function dayFromWords(t, future) {
   }
   return isoOf(d);
 }
+// Nombres dits en lettres (« trente-trois ») → chiffres. « un » ou « une » seuls restent des articles.
+const NUM_WORDS = { zero: 0, un: 1, une: 1, deux: 2, trois: 3, quatre: 4, cinq: 5, six: 6, sept: 7, huit: 8, neuf: 9, dix: 10, onze: 11, douze: 12,
+  treize: 13, quatorze: 14, quinze: 15, seize: 16, vingt: 20, vingts: 20, trente: 30, quarante: 40, cinquante: 50, soixante: 60, cent: 100, cents: 100, mille: 1000 };
+function wordsToDigits(t) {
+  const toks = t.match(/[a-z]+(?:-[a-z]+)*|[^a-z]+/g) || [];
+  const isNum = (w) => w.split("-").every((p) => p === "et" || NUM_WORDS[p] !== undefined) && w !== "et";
+  const value = (words) => {
+    let total = 0, cur = 0;
+    for (const w of words) {
+      const v = NUM_WORDS[w];
+      if (v === 100) cur = (cur || 1) * 100;
+      else if (v === 1000) { total += (cur || 1) * 1000; cur = 0; }
+      else if (v === 20 && cur % 100 === 4) cur += 76; // quatre-vingt
+      else cur += v;
+    }
+    return total + cur;
+  };
+  let out = "", i = 0;
+  while (i < toks.length) {
+    if (!isNum(toks[i])) { out += toks[i++]; continue; }
+    // Suite de mots-nombres séparés par des espaces ou « et ».
+    let j = i, words = [], end = i;
+    while (j < toks.length) {
+      if (isNum(toks[j])) { words.push(...toks[j].split("-").filter((p) => p !== "et")); end = j; j++; }
+      else if (/^\s+$/.test(toks[j]) && j + 1 < toks.length && (isNum(toks[j + 1]) || (toks[j + 1] === "et" && j + 3 < toks.length && isNum(toks[j + 3])))) { j++; if (toks[j] === "et") j += 2; }
+      else break;
+    }
+    if (words.length === 1 && (words[0] === "un" || words[0] === "une")) out += toks[i];
+    else out += String(value(words));
+    i = end + 1;
+  }
+  return out;
+}
+// Distance entre deux mots (fautes de la dictée : « vintède » pour « vinted »).
+function lev(a, b) {
+  const m = a.length, n = b.length, d = Array.from({ length: m + 1 }, (_, i) => [i]);
+  for (let j = 1; j <= n; j++) d[0][j] = j;
+  for (let i = 1; i <= m; i++) for (let j = 1; j <= n; j++) d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+  return d[m][n];
+}
+function findSection(text) {
+  const words = text.split(/[^a-z0-9]+/).filter(Boolean);
+  let best = null, score = 0;
+  for (const sec of liveSecs()) {
+    const n = norm(sec.name).replace(/[^a-z0-9 ]/g, " ").replace(/\s+/g, " ").trim();
+    if (!n) continue;
+    let sc = 0;
+    if ((" " + words.join(" ") + " ").includes(" " + n + " ")) sc = 3;
+    else {
+      const first = n.split(" ")[0];
+      if (first.length >= 3 && words.includes(first)) sc = 2;
+      else if (first.length >= 4 && words.some((w) => w.length >= 4 && lev(w, first) <= (first.length >= 7 ? 2 : 1))) sc = 1;
+    }
+    if (sc > score) { score = sc; best = sec; }
+  }
+  return best;
+}
+const MONTH_WORDS = ["janvier", "fevrier", "mars", "avril", "mai", "juin", "juillet", "aout", "septembre", "octobre", "novembre", "decembre"];
+function explicitDate(t) {
+  const m = t.match(/\b(?:le\s+)?(\d{1,2})(?:er)?\s+(janvier|fevrier|mars|avril|mai|juin|juillet|aout|septembre|octobre|novembre|decembre)\b/);
+  if (!m) return null;
+  const now = new Date(), d = new Date(now.getFullYear(), MONTH_WORDS.indexOf(m[2]), Number(m[1]));
+  if (d > now && (d - now) / 86400000 > 60) d.setFullYear(d.getFullYear() - 1);
+  return isoOf(d);
+}
+const MONEY_VERB = /(vend\w*|vente|gagne\w*|recu\w*|encaiss\w*|touche\w*|fait|course\w*|pourboire|salaire|achet\w*|\beue?s?\b|paye\w*|depens\w*|essence|carburant|plein|loyer|frais|abonnement|facture|assurance|investi\w*|stock|coute\w*|rapporte\w*|sortie)/g;
 function parseVoice(text) {
-  const raw = String(text).trim(), t = " " + norm(raw) + " ";
+  const raw = String(text).trim();
+  let t = " " + wordsToDigits(norm(raw)).replace(/(\d)\s+virgule\s+(\d)/g, "$1,$2") + " ";
+  t = t.replace(/(\d+)\s*(?:€|euros?)\s*(\d{1,2})\b(?!\s*(?:€|euros?|h\b|heures?))/g, "$1,$2 €");
   const result = { ops: [], section: null, events: [] };
   // Création d'activité
   const mk = t.match(/(?:cree|creer|ajoute|ouvre|nouvelle)\s+(?:une\s+)?(?:nouvelle\s+)?activite\s+(?:appelee\s+|nommee\s+|qui s'appelle\s+)?([a-z0-9][a-z0-9 \-]{0,30}?)(?=[,.;]|\s+(?:avec|je|j'|c'est|couleur|pas|sans|en|elle|qui|et)\b|\s*$)/);
@@ -1525,9 +1591,9 @@ function parseVoice(text) {
     const kind = /achete pour (re)?vendre|achat[- ]revente|revente|stock/.test(t) ? "revente" : /depenses? perso|\bperso\b|personnel/.test(t) ? "perso" : "service";
     let rate = 0;
     if (/pas d'urssaf|sans urssaf|pas concerne|pas soumis/.test(t)) rate = 0;
-    else if (/vente de marchandises|12[,.]3/.test(t)) rate = 12.3;
-    else if (/urssaf/.test(t) && /service|livraison|21[,.]2/.test(t)) rate = 21.2;
-    else if (/urssaf/.test(t)) rate = kind === "revente" ? 12.3 : kind === "service" ? 21.2 : 0;
+    else if (/vente de marchandises|12[,.][34]/.test(t)) rate = 12.4;
+    else if (/urssaf/.test(t) && /service|livraison|21[,.][23]/.test(t)) rate = 21.3;
+    else if (/urssaf/.test(t)) rate = kind === "revente" ? 12.4 : kind === "service" ? 21.3 : 0;
     let premium = "", color = COLORS[data.sections.length % COLORS.length];
     for (const [w, p] of PREMIUM_WORDS) if (new RegExp(w === " or " ? "\\b(couleur|en|style|dore?e?) or\\b" : "\\b" + w + "\\b").test(t)) { premium = p; break; }
     if (!premium && /principale|importante|long terme|premium/.test(t)) premium = "gold";
@@ -1544,111 +1610,160 @@ function parseVoice(text) {
     let H = null, M = 0;
     if (hm) { H = Number(hm[1] || hm[3]); M = Number(hm[2] || hm[4] || 0); }
     let who = "";
-    if (wm && wm[2].trim()) {
+    if (wm && wm[2].trim() && !/^\d/.test(wm[2])) {
       const abs = rdv.index + rdv[0].length + after.indexOf(wm[0]) + wm[0].indexOf(wm[2]) - 1;
       const rawN = raw.normalize("NFC");
-      who = (wm[1] ? rawN.substr(abs - wm[1].length, wm[1].length) : "") + rawN.substr(abs, wm[2].length);
+      who = norm(rawN).length === t.trim().length ? (wm[1] ? rawN.substr(abs - wm[1].length, wm[1].length) : "") + rawN.substr(abs, wm[2].length) : (wm[1] || "") + wm[2];
     }
-    const date = /aujourd'hui|ce soir|cet apres-midi|ce matin/.test(t) ? todayISO() : dayFromWords(t.replace(/\d+\s*(?:h|heures?)\s*\d*/g, ""), true);
+    const date = explicitDate(t) || (/aujourd'hui|ce soir|cet apres-midi|ce matin/.test(t) ? todayISO() : dayFromWords(t.replace(/\d+\s*(?:h|heures?)\s*\d*/g, ""), true));
     result.events.push({ id: uid(), title: ("Rendez-vous " + who.trim()).trim().slice(0, 60), date,
       start: H !== null && H < 24 && M < 60 ? pad(H) + ":" + pad(M) : "", end: "", place: "", note: "" });
+    return result;
   }
-  // Opérations : chaque montant est relié au verbe qui le précède.
+  // Opérations : la phrase est découpée en morceaux ; chaque montant prend le verbe et l'activité de son morceau.
   const secs = liveSecs();
-  const named = secs.find((x) => t.includes(" " + norm(x.name) + " ") || t.includes(norm(x.name)));
+  if (!secs.length) return result;
+  const named = findSection(t);
   const sellSec = secs.find((x) => x.kind === "revente" && x.premium) || secs.find((x) => x.kind === "revente");
-  const date = dayFromWords(t.replace(/(recevrai|recois|verse|virement|paye)[^.,;]*/g, ""), false);
-  const pendingTalk = /pas encore (recu|paye|verse|touche)|je (serai|vais etre) paye|recevrai|sera verse|en attente/.test(t);
+  const perso = secs.find((x) => x.kind === "perso");
+  const earnSec = secs.find((x) => x.kind === "service") || secs.find((x) => x.kind !== "perso") || secs[0];
+  const date = explicitDate(t) || dayFromWords(t.replace(/(recevrai|recois|verse|virement|paye le|paye lundi|paye mardi)[^.,;]*/g, ""), false);
+  const pendingTalk = /pas encore (recu|paye|verse|touche)|je (serai|vais etre) paye|recevrai|sera verse|en attente|on doit me (payer|verser)/.test(t);
   const expected = pendingTalk ? dayFromWords((t.match(/(?:recevrai|paye|verse|virement)[^.,;]*/) || [""])[0], true) : null;
-  const objM = t.match(/(?:vend\w*|achet\w*|eue?s?|payee?s?)\s+(?:une?\s+|des\s+|la\s+|le\s+|l'|mon\s+|ma\s+|mes\s+)?([a-z\-]{3,}(?:\s+[a-z\-]{3,})?)/);
-  const object = objM && !/^(a|pour|au|chez|de|que)$/.test(objM[1].split(" ")[0]) ? objM[1].split(" ")[0] : "";
-  const re = /(\d+(?:[.,]\d{1,2})?)\s*(?:€|euros?\b|e\b)/g;
-  let m;
-  while ((m = re.exec(t))) {
-    const cents = parseAmount(m[1]);
-    if (!cents) continue;
-    const before = t.slice(Math.max(0, m.index - 70), m.index);
-    const verbs = [...before.matchAll(/(vend\w*|vente|gagne\w*|recu\w*|encaiss\w*|touche\w*|course\w*|pourboire|salaire|achet\w*|eue?s?\b|paye\w*|depens\w*|essence|carburant|plein|loyer|frais|abonnement|facture|assurance|investi\w*|stock)/g)];
-    const v = verbs.length ? verbs[verbs.length - 1][1] : "";
-    let type = "rev";
-    if (/^(achet|eue?s?$|investi|stock)/.test(v)) type = /pour (re)?vendre|stock|revente/.test(t) || (named || sellSec || {}).kind === "revente" ? "inv" : "dep";
-    else if (/^(paye|depens|essence|carburant|plein|loyer|frais|abonnement|facture|assurance)/.test(v)) type = "dep";
-    const sec = named || (type !== "dep" && /vend|vente|achet|eue?/.test(v) ? sellSec : null) || secs[0];
-    if (!sec) continue;
-    const need = type !== "rev" && /essence|carburant|plein|loyer|assurance/.test(before + " " + v);
-    const what = object ? (type === "rev" ? "Vente " : type === "inv" ? "Achat " : "") + object : /essence|carburant|plein/.test(v) ? "Carburant" : /loyer/.test(v) ? "Loyer" : "";
-    result.ops.push({ id: uid(), sectionId: sec.id, type, cents, date, label: capFirst(what), pay: "", rec: "", need,
-      pending: type === "rev" && pendingTalk, expected: type === "rev" && pendingTalk ? expected : null });
+  const clauses = t.split(/[,.;!?]|\bet (?=j'|je |ai |il |elle |on |puis )|\bpuis\b|\bensuite\b/);
+  let lastSec = null;
+  for (const c of clauses) {
+    const cs = findSection(c);
+    if (cs) lastSec = cs;
+    const re = /(\d+(?:[.,]\d{1,2})?)(\s*(?:€|euros?\b|eur\b|balles?\b|e\b))?/g;
+    let m;
+    while ((m = re.exec(c))) {
+      const after = c.slice(m.index + m[0].length);
+      if (/^\s*(?:h\b|h\d|heures?|km|kilo|%|pour ?cent|jours?|semaines?|mois|ans?\b|fois|articles?|pieces?|paires?|x\b|litres?|l\b|janvier|fevrier|mars|avril|mai|juin|juillet|aout|septembre|octobre|novembre|decembre|er\b)/.test(after)) continue;
+      const before = c.slice(0, m.index);
+      const verbs = [...before.matchAll(MONEY_VERB)];
+      if (!m[2] && !verbs.length) continue; // un nombre sans euros ni verbe d'argent : on l'ignore
+      const cents = parseAmount(m[1]);
+      if (!cents) continue;
+      const v = verbs.length ? verbs[verbs.length - 1][1] : (c.match(MONEY_VERB) || [""])[0];
+      let type = "rev";
+      const sec0 = cs || lastSec || named;
+      if (/^(achet|eue?s?$|investi|stock)/.test(v)) type = /pour (re)?vendre|stock|revente|lot/.test(c) || (sec0 || sellSec || {}).kind === "revente" ? "inv" : "dep";
+      else if (/^(paye|depens|essence|carburant|plein|loyer|frais|abonnement|facture|assurance|coute|sortie)/.test(v)) type = "dep";
+      const sec = sec0 || (type === "inv" || /vend|vente/.test(v) ? sellSec : null) || (type === "dep" ? (/essence|carburant|plein/.test(c) ? earnSec : perso) : earnSec) || secs[0];
+      const need = type !== "rev" && /essence|carburant|plein|loyer|assurance/.test(c);
+      const objM = c.match(/(?:vend\w*|achet\w*|\beue?s?\b|paye\w*)\s+(?:une?\s+|des\s+|la\s+|le\s+|l'|mon\s+|ma\s+|mes\s+|un lot de\s+)?([a-z\-]{3,})/);
+      const object = objM && !/^(pour|chez|que|sur|avec|dans|euros?|balles)$/.test(objM[1]) ? objM[1] : "";
+      const what = object ? (type === "rev" ? "Vente " : type === "inv" ? "Achat " : "") + object : /essence|carburant|plein/.test(c) ? "Carburant" : /loyer/.test(c) ? "Loyer" : "";
+      result.ops.push({ id: uid(), sectionId: sec.id, type, cents, date, label: capFirst(what).slice(0, 80), pay: "", rec: "", need,
+        pending: type === "rev" && pendingTalk, expected: type === "rev" && pendingTalk ? expected : null });
+    }
   }
   return result;
+}
+// iPhone : les résultats arrivent parfois cumulés (chacun reprend le précédent). On garde le texte une seule fois.
+function mergeTranscripts(parts) {
+  let txt = "";
+  for (const p0 of parts) {
+    const p = p0.trim();
+    if (!p) continue;
+    const a = txt.toLowerCase(), b = p.toLowerCase();
+    if (!txt || b.startsWith(a)) txt = p;
+    else if (a.includes(b)) continue;
+    else txt += " " + p;
+  }
+  return txt;
 }
 let recog = null;
 function voiceSheet() {
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-  const box = h("textarea", { class: "voice-text", rows: "4", maxlength: "1000", placeholder: "Ex. « Aujourd'hui j'ai vendu une doudoune 60 €, je l'avais achetée 33 €. Je recevrai l'argent lundi. »", "aria-label": "Ce que tu as fait" });
-  const status = h("p", { class: "voice-status", "aria-live": "polite", text: SR ? "Touche la boule et parle." : "Touche le micro du clavier pour dicter, puis « Comprendre »." });
+  const box = h("textarea", { class: "voice-text", rows: "3", maxlength: "1000", placeholder: "Ex. « J'ai vendu une doudoune 60 € sur Vinted, achetée 33 €. »", "aria-label": "Ce que tu as fait" });
+  const status = h("p", { class: "voice-status", "aria-live": "polite" });
   const preview = h("div", { class: "voice-preview" });
-  const mic = h("button", { type: "button", class: "voice-mic", "aria-label": "Parler", hidden: !SR }, micIcon(28));
+  const mic = h("button", { type: "button", class: "voice-mic", "aria-label": "Parler", hidden: !SR }, micIcon(30));
   const stop = () => { if (recog) { try { recog.stop(); } catch (e) {} } };
-  mic.addEventListener("click", () => {
+  const listen = () => {
     if (recog) { stop(); return; }
     try {
       recog = new SR();
-      recog.lang = "fr-FR"; recog.interimResults = true; recog.continuous = false;
+      recog.lang = "fr-FR"; recog.interimResults = true; recog.continuous = false; recog.maxAlternatives = 1;
       const startText = box.value ? box.value.trim() + " " : "";
-      recog.onresult = (e) => { let txt = ""; for (const r of e.results) txt += r[0].transcript; box.value = startText + txt; };
-      recog.onerror = (e) => { status.textContent = e.error === "not-allowed" ? "Micro refusé : autorise-le dans les réglages de Safari, ou utilise le micro du clavier." : "Je n'ai pas bien entendu. Réessaie ou utilise le micro du clavier."; };
-      recog.onend = () => { recog = null; mic.classList.remove("on"); if (box.value.trim()) understand(); else if (!status.textContent.includes("refusé")) status.textContent = "Touche la boule et parle."; };
-      recog.start(); mic.classList.add("on"); status.textContent = "Je t'écoute…";
-    } catch (e) { recog = null; status.textContent = "Le micro n'est pas disponible ici : utilise celui du clavier."; }
-  });
+      recog.onresult = (e) => { box.value = startText + mergeTranscripts(Array.from(e.results).map((r) => r[0].transcript)); };
+      recog.onerror = (e) => {
+        status.textContent = e.error === "not-allowed" || e.error === "service-not-allowed"
+          ? "Micro refusé. Autorise-le dans Réglages de l'iPhone, Safari, Micro. En attendant, touche le texte et utilise le micro du clavier."
+          : e.error === "no-speech" ? "Je n'ai rien entendu. Touche la boule et parle près du micro." : "Je n'ai pas bien entendu. Réessaie, ou dicte avec le micro du clavier.";
+      };
+      recog.onend = () => { recog = null; mic.classList.remove("on"); if (box.value.trim()) understand(); };
+      recog.start(); mic.classList.add("on"); status.textContent = "Je t'écoute… Parle normalement, puis attends une seconde.";
+    } catch (e) { recog = null; mic.classList.remove("on"); status.textContent = "Le micro n'est pas disponible ici : touche le texte et utilise le micro du clavier."; }
+  };
+  mic.addEventListener("click", listen);
   const understand = () => {
     const r = parseVoice(box.value);
     preview.replaceChildren();
-    const items = [];
+    const rows = [];
     if (r.section) {
       const exists = data.sections.find((x) => norm(x.name) === norm(r.section.name));
-      if (exists) preview.append(h("p", { class: "hint", text: `L'activité « ${exists.name} » existe déjà${exists.archived ? " (archivée : relance-la depuis Activités archivées)" : ""}.` }));
-      else items.push({ kind: "section", data: r.section, text: `Créer l'activité « ${r.section.name} » : ${KINDS[r.section.kind].label.toLowerCase()}, ${r.section.rate ? "URSSAF " + pctText(r.section.rate) : "pas d'URSSAF"}${r.section.premium ? ", couleur " + PREMIUM[r.section.premium].label.toLowerCase() : ""}${r.section.pinned ? ", épinglée" : ""}` });
+      if (exists) preview.append(h("p", { class: "hint", text: `L'activité « ${exists.name} » existe déjà${exists.archived ? " (archivée)" : ""}.` }));
+      else rows.push({ kind: "section", data: r.section, el: h("span", { text: `Créer l'activité « ${r.section.name} » : ${KINDS[r.section.kind].label.toLowerCase()}, ${r.section.rate ? "URSSAF " + pctText(r.section.rate) : "pas d'URSSAF"}${r.section.premium ? ", couleur " + PREMIUM[r.section.premium].label.toLowerCase() : ""}${r.section.pinned ? ", épinglée" : ""}` }) });
     }
-    for (const e of r.events) items.push({ kind: "event", data: e, text: `${e.title}, ${longDay(e.date)}${e.start ? " à " + e.start.replace(":", "h") : ""}` });
+    for (const e of r.events) rows.push({ kind: "event", data: e, el: h("span", { text: `${e.title}, ${longDay(e.date)}${e.start ? " à " + e.start.replace(":", "h") : ""}` }) });
     for (const o of r.ops) {
-      const sec = sectionById(o.sectionId);
-      items.push({ kind: "op", data: o, text: `${TYPE_LABEL[o.type]} de ${money(o.cents)}${o.label ? " « " + o.label + " »" : ""} dans ${sec ? sec.name : "?"}, ${niceDate(o.date)}${o.pending ? `, pas encore reçu (prévu le ${niceDate(o.expected)})` : ""}${o.need ? ", besoin obligatoire" : ""}` });
+      // Ligne modifiable sur place : type, montant, activité, date. Pas besoin d'ouvrir un autre écran pour corriger.
+      const typ = h("select", { class: "vp-sel", "aria-label": "Type" }, TYPE_KEYS.map((k) => h("option", { value: k, text: k === "inv" ? "Investi" : TYPE_LABEL[k] })));
+      typ.value = o.type;
+      const amt = h("input", { class: "vp-amt num", inputmode: "decimal", "aria-label": "Montant", value: amountText(o.cents) });
+      const sel = h("select", { class: "vp-sel", "aria-label": "Activité" }, liveSecs().map((x) => h("option", { value: x.id, text: x.name })));
+      sel.value = o.sectionId;
+      const lab = h("input", { class: "vp-lab", maxlength: "80", "aria-label": "Description", placeholder: "Description", value: o.label });
+      const dt = h("input", { class: "vp-date", type: "date", "aria-label": "Date", value: o.date });
+      const pend = h("input", { type: "checkbox", checked: o.pending });
+      rows.push({ kind: "op", data: o, typ, amt, sel, lab, dt, pend,
+        el: h("div", { class: "vp-edit" }, h("div", { class: "vp-line" }, typ, amt, sel), h("div", { class: "vp-line" }, lab, dt),
+          h("label", { class: "vp-pend" }, pend, h("span", { text: o.expected ? `Pas encore reçu (prévu le ${niceDate(o.expected)})` : "Pas encore reçu" }))) });
     }
-    if (!items.length) { status.textContent = "Je n'ai trouvé ni montant ni activité à créer. Dis par exemple « vendu une veste 25 euros sur Vinted »."; return; }
-    status.textContent = "Voici ce que j'ai compris. Décoche ce qui est faux, ou touche une ligne pour la corriger.";
-    const checks = items.map((it) => {
-      const cb = h("input", { type: "checkbox", checked: true });
-      const row = h("label", { class: "vp-row" }, cb, h("span", { text: it.text }));
-      if (it.kind === "op") row.append(h("button", { type: "button", class: "link small", text: "Corriger", onclick: (e) => { e.preventDefault(); closeSheet(); opSheet(Object.assign({}, it.data)); } }));
-      preview.append(row);
+    if (!rows.length) { status.textContent = "Je n'ai trouvé ni montant ni rendez-vous. Dis par exemple « vendu une veste 25 euros sur Vinted »."; return; }
+    status.textContent = "Vérifie, corrige si besoin, puis enregistre.";
+    const checks = rows.map((it) => {
+      const cb = h("input", { type: "checkbox", checked: true, "aria-label": "Garder cette ligne" });
+      preview.append(h("div", { class: "vp-row" }, cb, it.el));
       return cb;
     });
-    preview.append(h("div", { class: "btns" }, h("button", { type: "button", class: "btn primary", text: "Tout enregistrer", onclick: () => {
-      let n = 0;
-      items.forEach((it, i) => {
+    const saveBtn = h("button", { type: "button", class: "btn primary", text: "Tout enregistrer", onclick: () => {
+      const added = [];
+      let bad = false;
+      rows.forEach((it, i) => {
         if (!checks[i].checked) return;
-        if (it.kind === "section") { data.sections.push({ id: uid(), notes: "", reinvest: 0, ...it.data, rates: [{ from: "2000-01-01", rate: it.data.rate }] }); n++; return; }
-        if (it.kind === "event") { data.events.push(it.data); n++; return; }
-        const { pending, expected, ...op } = it.data;
-        if (!sectionById(op.sectionId)) return;
-        if (pending) data.pending.push({ ...op, expected }); else data.ops.push(op);
-        n++;
+        if (it.kind === "section") { const sec = { id: uid(), notes: "", reinvest: 0, vl: 0, ...it.data, rates: [{ from: "2000-01-01", rate: it.data.rate }] }; data.sections.push(sec); added.push(["sections", sec]); return; }
+        if (it.kind === "event") { data.events.push(it.data); added.push(["events", it.data]); return; }
+        const cents = parseAmount(it.amt.value);
+        if (cents === null || !sectionById(it.sel.value) || !isDate(it.dt.value)) { it.amt.classList.add("bad"); bad = true; return; }
+        const type = TYPE_KEYS.includes(it.typ.value) ? it.typ.value : "rev";
+        const op = { id: it.data.id, sectionId: it.sel.value, type, cents, date: it.dt.value, label: it.lab.value.trim().slice(0, 80), pay: "", rec: "", need: type !== "rev" && it.data.need };
+        if (it.pend.checked && type === "rev") { const p = { ...op, expected: it.data.expected || dayFromWords("", true) }; data.pending.push(p); added.push(["pending", p]); }
+        else { data.ops.push(op); added.push(["ops", op]); }
       });
+      if (bad) { status.textContent = "Un montant ou une date n'est pas valide : corrige la ligne en rouge."; for (const [k, x] of added) data[k] = data[k].filter((y) => y !== x); return; }
       if (!save()) { status.textContent = "Impossible d'enregistrer : stockage plein ou bloqué."; return; }
-      closeSheet(); render("fade"); toast(n ? `${n} élément${n > 1 ? "s" : ""} enregistré${n > 1 ? "s" : ""}` : "Rien d'enregistré");
-    } })));
+      closeSheet(); render("fade");
+      const n = added.length;
+      toast(n ? `${n} élément${n > 1 ? "s" : ""} enregistré${n > 1 ? "s" : ""}` : "Rien d'enregistré", false, n ? { label: "Annuler", fn: () => {
+        for (const [k, x] of added) data[k] = data[k].filter((y) => y !== x);
+        save(); render("fade"); toast("Annulé");
+      } } : null);
+    } });
+    preview.append(h("div", { class: "btns" }, saveBtn));
   };
   openSheet(h("div", { class: "voice" },
     h("h2", { id: "sheet-title", text: "Dis-moi ce que tu as fait" }),
     mic, status, box,
-    h("div", { class: "btns" },
-      h("button", { type: "button", class: "btn primary", text: "Comprendre", onclick: () => { stop(); understand(); } }),
-      h("button", { type: "button", class: "btn", text: "Fermer", onclick: () => { stop(); closeSheet(); } })),
+    h("div", { class: "btns" }, h("button", { type: "button", class: "btn primary", text: "Comprendre", onclick: () => { stop(); understand(); } })),
     preview,
-    h("p", { class: "hint", text: "Tu peux aussi dire « crée une activité Vinted, j'achète pour revendre, pas d'URSSAF, couleur or, épinglée ». La dictée passe par le service vocal d'Apple ; ce que tu dis n'est enregistré que dans l'appli." })));
-  if (!SR) setTimeout(() => box.focus(), 120);
+    tip("info", "Exemples", "« J'ai fait 45 € sur Uber hier. » « Vendu une veste 25 euros sur Vinted, achetée 8 €. » « Plein d'essence 60 euros. » « Rendez-vous chez le comptable lundi à 14h30. » « Crée une activité Sneakers, j'achète pour revendre, pas d'URSSAF, couleur or. » La dictée passe par le service vocal d'Apple ; le texte n'est enregistré que dans l'appli.")));
+  sheet.addEventListener("close", stop, { once: true });
+  // On écoute tout de suite : toucher la boule suffit.
+  if (SR) listen(); else { status.textContent = "Touche le texte, puis le micro du clavier pour dicter."; setTimeout(() => box.focus(), 120); }
 }
 function micIcon(size) {
   return s("svg", { viewBox: "0 0 24 24", width: String(size), height: String(size), "aria-hidden": "true" },
@@ -1685,7 +1800,7 @@ function faceIcon() {
 // ---------- Graphique : par jour ou par mois ----------
 let chartMode = "day";
 const CHART_MODES = [["day", "Jour"], ["month", "Mois"]];
-const CHART_NAMES = { day: "Bénéfice par jour", month: "Bénéfice par mois" };
+const CHART_NAMES = { day: "Net par jour", month: "Net par mois" };
 // Le graphique se termine à la fin de la période choisie (sans dépasser aujourd'hui).
 function chartEnd() {
   const t = todayISO();
@@ -1713,10 +1828,11 @@ function chartBuckets() {
 function lineChart(scopeOps, parts, enter) {
   const bk = chartBuckets();
   const sums = bk.map((b) => totals(between(scopeOps, b.from, b.to)));
-  const total = sums.map((t) => t.net);
+  const total = bk.map((b) => pocketOf(between(scopeOps, b.from, b.to)));
   const flows = !parts;
-  const lines = (parts || []).map((sec) => ({ sec, values: bk.map((b) => between(scopeOps, b.from, b.to).filter((o) => o.sectionId === sec.id).reduce((a, o) => a + netOf(o), 0)) }));
-  const all = total.concat(...lines.map((l) => l.values));
+  const lines = (parts || []).map((sec) => ({ sec, values: bk.map((b) => between(scopeOps, b.from, b.to).filter((o) => o.sectionId === sec.id).reduce((a, o) => a + pocketOp(o), 0)) }));
+  const invs = sums.map((t) => t.inv), showInv = !flows && invs.some((v) => v > 0);
+  const all = total.concat(...lines.map((l) => l.values), showInv ? invs : []);
   if (flows) sums.forEach((t) => all.push(t.rev, -(t.dep + t.inv)));
   let max = Math.max(0, ...all), min = Math.min(0, ...all);
   if (max === min) max = min + 100;
@@ -1731,7 +1847,7 @@ function lineChart(scopeOps, parts, enter) {
     s("clipPath", { id: id + "dn" }, s("rect", { x: 0, y: zeroY + 2, width: W, height: Math.max(0, H - zeroY) })),
     // Effet néon : la courbe du total brille, aucune activité ne peut avoir ce rendu.
     s("filter", { id: id + "glow", x: "-10%", y: "-50%", width: "120%", height: "200%" },
-      s("feGaussianBlur", { in: "SourceGraphic", stdDeviation: "2.6", result: "b" }),
+      s("feGaussianBlur", { in: "SourceGraphic", stdDeviation: "1.5", result: "b" }),
       s("feMerge", null, s("feMergeNode", { in: "b" }), s("feMergeNode", { in: "SourceGraphic" })))));
   for (const gv of [max, (max + min) / 2, min]) if (Math.abs(y(gv) - zeroY) > 8) svg.append(s("line", { class: "grid", x1: 0, x2: W, y1: y(gv), y2: y(gv) }));
   const guide = s("line", { class: "guide", x1: -10, x2: -10, y1: top - 6, y2: base });
@@ -1745,7 +1861,6 @@ function lineChart(scopeOps, parts, enter) {
       if (t.inv) svg.append(s("rect", { class: "fl fl-inv", x: bx, y: y(-t.dep), width: bw, height: Math.max(1, y(-(t.dep + t.inv)) - y(-t.dep)), rx: 2 }));
     });
   }
-  for (const l of lines) svg.append(s("path", { class: "part", d: smoothPath(l.values.map((v, i) => [x(i), y(v)])), stroke: l.sec.color }));
   const pts = total.map((v, i) => [x(i), y(v)]);
   const line = smoothPath(pts);
   const area = line + `L${x(bk.length - 1).toFixed(1)},${zeroY.toFixed(1)}L${x(0).toFixed(1)},${zeroY.toFixed(1)}Z`;
@@ -1756,6 +1871,12 @@ function lineChart(scopeOps, parts, enter) {
     svg.append(g);
   }
   svg.append(s("line", { class: "axis", x1: 0, x2: W, y1: zeroY, y2: zeroY }));
+  // Les activités passent par-dessus le total, avec un liseré blanc : chaque couleur reste lisible.
+  if (showInv) svg.append(s("path", { class: "curve-inv", d: smoothPath(invs.map((v, i) => [x(i), y(v)])), filter: `url(#${id}glow)` }));
+  for (const l of lines) {
+    const d = smoothPath(l.values.map((v, i) => [x(i), y(v)]));
+    svg.append(s("path", { class: "part-case", d }), s("path", { class: "part", d, stroke: l.sec.color }));
+  }
   const dot = s("circle", { class: "pt", cx: -20, cy: -20, r: 5 });
   svg.append(dot);
   const every = bk.length > 12 ? 2 : 1;
@@ -1774,9 +1895,10 @@ function lineChart(scopeOps, parts, enter) {
         h("span", { class: "cap-part" }, h("span", { class: "sw fl-rev-sw" }), "Revenus " + money(t.rev)),
         h("span", { class: "cap-part" }, h("span", { class: "sw fl-dep-sw" }), "Dépenses " + money(t.dep)),
         h("span", { class: "cap-part" }, h("span", { class: "sw fl-inv-sw" }), "Investi " + money(t.inv))));
-    } else if (lines.length > 1) {
+    } else if (lines.length > 1 || invs[i]) {
       cap.append(h("span", { class: "cap-parts" }, lines.filter((l) => l.values[i] !== 0).map((l) =>
-        h("span", { class: "cap-part" }, secDot(l.sec, "sw"), `${l.sec.name} ${signed(l.values[i])}`))));
+        h("span", { class: "cap-part" }, secDot(l.sec, "sw"), `${l.sec.name} ${signed(l.values[i])}`)),
+        invs[i] ? h("span", { class: "cap-part" }, h("span", { class: "sw lg-inv" }), "Investi " + money(invs[i])) : null));
     }
   };
   bk.forEach((b, i) => {
@@ -1790,12 +1912,13 @@ function lineChart(scopeOps, parts, enter) {
   show(sel >= 0 ? sel : bk.length - 1);
   const legend = flows
     ? h("div", { class: "legend" },
-      h("span", { class: "lg" }, h("span", { class: "lg-line" }), "Bénéfice"),
+      h("span", { class: "lg" }, h("span", { class: "lg-line" }), "Net"),
       h("span", { class: "lg" }, h("span", { class: "sw fl-rev-sw" }), "Revenus"),
       h("span", { class: "lg" }, h("span", { class: "sw fl-dep-sw" }), "Dépenses"),
       h("span", { class: "lg" }, h("span", { class: "sw fl-inv-sw" }), "Investi"))
     : lines.length ? h("div", { class: "legend" },
-      h("span", { class: "lg" }, h("span", { class: "lg-line" }), "Total"),
+      h("span", { class: "lg" }, h("span", { class: "lg-line" }), "Total net"),
+      showInv ? h("span", { class: "lg" }, h("span", { class: "lg-line lg-inv" }), "Investi") : null,
       lines.map((l) => h("span", { class: "lg" }, secDot(l.sec, "sw"), l.sec.name))) : null;
   // Changer d'échelle : toucher Jour / Mois, ou glisser le graphique.
   let card = null;
@@ -1843,11 +1966,11 @@ function activitiesTable(scopeOps) {
       const row = activityButton(sec, "at-row", [
         h("span", { class: "at-head" }, secDot(sec), h("span", { class: "at-name", text: sec.name }), sec.pinned ? pinIcon() : null,
           h("span", { class: "at-net num " + tone(net) }, arrowOf(net) + signed(net), h("span", { class: "at-netlab", text: " net" }))),
-        h("span", { class: "at-cells" + (k === "perso" ? " two" : "") },
+        h("span", { class: "at-cells" + (k === "perso" ? " two" : everTaxed(sec) ? "" : " three") },
           k === "perso" ? null : cell("Revenus", money(t.rev)),
           cell("Dépenses", out(t.dep)),
           cell("Investi", out(t.inv)),
-          k === "perso" ? null : everTaxed(sec) ? cell("URSSAF", out(urs)) : cell("URSSAF", "Non soumis", "muted"))], "from-right");
+          k !== "perso" && everTaxed(sec) ? cell("URSSAF", out(urs)) : null)], "from-right");
       if (sec.premium && PREMIUM[sec.premium]) { row.classList.add("premium"); row.style.setProperty("--premium", PREMIUM[sec.premium].grad); }
       card.append(row);
     }
@@ -1857,7 +1980,7 @@ function activitiesTable(scopeOps) {
     h("span", { class: "at-head" }, h("span", { class: "at-name", text: "Total" }),
       h("span", { class: "at-net num " + tone(net) }, arrowOf(net) + signed(net), h("span", { class: "at-netlab", text: " net" }))),
     h("span", { class: "at-cells" }, cell("Revenus", money(T.rev)), cell("Dépenses", out(T.dep)), cell("Investi", out(T.inv)), cell("URSSAF", out(T.urs)))));
-  card.append(h("p", { class: "hint", text: "Net = revenus − dépenses − investi − URSSAF. L'URSSAF ne s'applique qu'aux activités qui y sont soumises, avec le taux en vigueur à la date de chaque revenu." }));
+  card.append(tip("info", "Comment c'est calculé", "Net = ce qui arrive sur ton compte : revenus − dépenses − investi − URSSAF (et impôt libératoire si tu l'as activé). L'URSSAF ne touche que les activités qui y sont soumises, avec le taux en vigueur à la date de chaque revenu. La TVA ne compte pas : en micro-entreprise sous les seuils, tu n'en factures pas."));
   return card;
 }
 
@@ -1906,23 +2029,18 @@ function goalTip(op) {
 function goalPlanCard() {
   const plan = goalPlan();
   if (!plan) return null;
-  const card = h("section", { class: "card gplan" }, h("div", { class: "card-head" }, h("h2", { text: "Sur chaque bénéfice" })));
-  if (plan.none) {
-    card.append(h("p", { class: "loss small", text: "▼ Pas encore de bénéfice pour calculer la répartition. Saisis tes revenus et tes dépenses : l'appli calculera la part de chaque objectif." }));
-    return card;
-  }
+  const card = h("section", { class: "card gplan" }, h("div", { class: "card-head" }, h("h2", { text: "Sur chaque bénéfice de 100 €" })));
+  if (plan.none) { card.append(tip("warn", "Pas encore de bénéfice", "Saisis tes revenus et tes dépenses : l'appli calculera la part de chaque objectif sur chaque bénéfice.")); return card; }
   const k = Math.max(1, plan.totalShare);
-  card.append(h("p", { class: "muted small", text: `Ce qu'il te reste en moyenne : ${money(plan.avg)} par mois, après dépenses et URSSAF. Sur chaque bénéfice de 100 €, mets de côté :` }));
   const rows = plan.items.map((it) => ({ it, per100: Math.round((10000 * it.share) / k) })).filter((x) => x.per100 >= 100);
-  card.append(h("div", { class: "gp-rows" }, rows.map(({ it, per100 }) => h("div", { class: "gp-row" }, colorDot(it.g.color),
-    h("span", { class: "gp-name", text: it.g.name }), h("span", { class: "muted small", text: `${money(it.need)} par mois` }),
+  card.append(h("div", { class: "gp-rows" }, rows.map(({ it, per100 }) => h("div", { class: "gp-row" }, goalDot(it.g),
+    h("span", { class: "gp-name", text: it.g.name }), h("span", { class: "muted small", text: `${money(it.need)}/mois` }),
     h("strong", { class: "num", text: money(per100) })))));
   const pct = Math.round(plan.totalShare * 100);
   if (plan.totalShare > 1) {
     const miss = plan.items.reduce((a, it) => a + it.need, 0) - plan.avg;
-    card.append(h("p", { class: "loss small", text: `▼ Tes objectifs demandent ${pct} % de ce qui te reste : impossible à tenir à ce rythme. Il manque ${money(miss)} par mois. Repousse une date, baisse un montant ou augmente tes revenus.` }));
-  } else card.append(h("p", { class: "gain small", text: `▲ Tenable : tes objectifs prennent ${pct} % de ce qui te reste. Le reste est à toi.` }));
-  card.append(h("p", { class: "hint", text: "Recalculé à chaque opération : si tes revenus baissent, la part de chaque objectif augmente." }));
+    card.append(tip("warn", "Trop ambitieux à ce rythme", `Tes objectifs demandent ${pct} % de ce qui te reste en moyenne (${money(plan.avg)} par mois). Il manque ${money(miss)} par mois. Repousse une date, baisse un montant ou augmente tes revenus.`));
+  } else card.append(tip("info", `Tenable : ${pct} % de ton reste`, `Calculé sur ce qui te reste en moyenne : ${money(plan.avg)} par mois après dépenses et URSSAF. Recalculé à chaque opération : si tes revenus baissent, la part de chaque objectif augmente.`));
   return card;
 }
 
@@ -1974,7 +2092,8 @@ function openMenu() {
         link("#/sauvegarde", "Réglages et sauvegarde", r.page === "sauvegarde", null, "m-small"),
         h("button", { type: "button", class: "btn primary m-new", text: "+ Opération",
           onclick: () => { menu.close(); opSheet(null, r.page === "act" ? r.sec.id : null); } })),
-      h("p", { class: "m-version", text: "Version " + VERSION + (pend ? `, ${pend} opération${pend > 1 ? "s" : ""} à clarifier` : "") }))));
+      h("p", { class: "m-version" }, "Version " + VERSION + (pend ? `, ${pend} opération${pend > 1 ? "s" : ""} à clarifier` : ""),
+        data.trash.length ? h("a", { href: "#/corbeille", class: "m-trash", onclick: () => { navDir = "fade"; menu.close(); } }, `Corbeille (${data.trash.length})`) : null))));
   if (!menu.open) menu.showModal();
 }
 menu.addEventListener("close", () => { menu.classList.remove("drag"); menu.style.transform = ""; menu.style.transition = ""; });
@@ -1983,7 +2102,7 @@ menu.addEventListener("close", () => { menu.classList.remove("drag"); menu.style
 // Comme sur l'iPhone : la page suivante est déjà là, collée à la page actuelle, et suit le doigt.
 // Le geste choisit un sens (horizontal ou vertical) dès les premiers millimètres : jamais les deux à la fois.
 const EDGE = 26;
-let gst = null, skipRender = false;
+let gst = null, skipRender = false, dataVer = 0;
 function routeOf(hash) {
   const parts = String(hash).replace(/^#\/?/, "").split("/");
   if (parts[0] === "a" && parts[1]) {
@@ -1998,8 +2117,8 @@ function routeOf(hash) {
 }
 const isFloat = (el) => el && el.classList && el.classList.contains("fab-zone");
 function buildView(r) {
-  const views = { dash: dashView, activites: activitiesView, operations: operationsView, recurrent: recurringView, calendrier: calendarView,
-    objectifs: goalsView, urssaf: urssafView, notes: notesView, analyse: analysisView, sauvegarde: backupView };
+  const views = { dash: dashView, activites: activitiesView, recurrent: recurringView, calendrier: calendarView,
+    objectifs: goalsView, urssaf: urssafView, notes: notesView, analyse: analysisView, sauvegarde: backupView, corbeille: trashView };
   return (r.page === "act" ? activityView(r.sec, r.tab) : views[r.page]()).filter(Boolean);
 }
 function floatBox() {
@@ -2007,43 +2126,78 @@ function floatBox() {
   if (!f) { f = h("div", { id: "float" }); document.body.append(f); }
   return f;
 }
-function peekFor(g, dir) {
-  if (g.peeks[dir] !== undefined) return g.peeks[dir];
-  const target = swipeTarget(dir);
-  if (!target) return (g.peeks[dir] = null);
+// Navigation sans historique : l'iPhone n'a plus de « page précédente » à afficher quand on glisse depuis le bord.
+function navTo(hash) {
+  if (location.hash === hash || (hash === "#/" && (location.hash === "" || location.hash === "#"))) render(navDir || "fade");
+  else location.replace(hash);
+}
+document.addEventListener("click", (e) => {
+  if (e.defaultPrevented || e.button > 0 || e.metaKey || e.ctrlKey) return;
+  const a = e.target.closest && e.target.closest("a[href^='#']");
+  if (!a || a.target) return;
+  e.preventDefault();
+  navTo(a.getAttribute("href"));
+});
+
+// Pages voisines préparées à l'avance : au moment de glisser, elles sont déjà là.
+let peekCache = {};
+function buildPeek(target, dir) {
   const saved = lastHero;
   const kids = buildView(routeOf(target));
   lastHero = saved;
   const floats = kids.filter(isFloat);
   const main = h("main", { class: "peek-main" }, kids.filter((k) => !isFloat(k)));
   const box = h("div", { class: "peek", "aria-hidden": "true" }, main);
-  box.style.transform = `translate3d(${dir * g.W}px,0,0)`;
+  box.style.transform = `translate3d(${dir * (window.innerWidth + 40)}px,0,0)`;
+  box.style.visibility = "hidden";
   document.body.append(box);
-  return (g.peeks[dir] = { target, box, main, floats });
+  return { target, box, main, floats, ver: dataVer };
+}
+function dropPeeks() { for (const k of Object.keys(peekCache)) { const p = peekCache[k]; if (p) p.box.remove(); } peekCache = {}; }
+let peekTimer = 0;
+function schedulePeeks() {
+  clearTimeout(peekTimer);
+  dropPeeks();
+  if (!swipePage()) return;
+  try { if (localStorage.getItem("monAppli.noPeek")) return; } catch (e) {}
+  peekTimer = setTimeout(() => {
+    if (gst || sheet.open || menu.open || document.getElementById("lock")) return;
+    for (const dir of [1, -1]) { const t = swipeTarget(dir); if (t) peekCache[dir] = buildPeek(t, dir); }
+  }, 450);
+}
+function peekFor(g, dir) {
+  if (g.peeks[dir] !== undefined) return g.peeks[dir];
+  const target = swipeTarget(dir);
+  if (!target) return (g.peeks[dir] = null);
+  const c = peekCache[dir];
+  if (c && c.target === target && c.ver === dataVer) { delete peekCache[dir]; return (g.peeks[dir] = c); }
+  return (g.peeks[dir] = buildPeek(target, dir));
 }
 function clearPeeks(g) { for (const k of Object.keys(g.peeks || {})) { const p = g.peeks[k]; if (p) p.box.remove(); } g.peeks = {}; }
 function adoptPeek(g, p) {
-  // La page qui arrive devient la vraie page, telle quelle : pas de rechargement, pas de saut.
+  // La page qui arrive devient la vraie page telle quelle : pas de rechargement, pas de saut.
   skipRender = true;
-  location.hash = p.target;
-  lastHash = location.hash;
+  location.replace(p.target);
+  lastHash = p.target;
   app.style.transition = "none"; app.style.transform = "";
   app.classList.remove("in-left", "in-right", "in-fade", "in-from-left", "in-from-right", "is-analyse");
   window.scrollTo(0, 0);
   app.replaceChildren(...Array.from(p.main.childNodes));
   floatBox().replaceChildren(...p.floats);
-  for (const k of Object.keys(g.peeks)) { const q = g.peeks[k]; if (q) q.box.remove(); }
-  g.peeks = {};
+  clearPeeks(g);
+  document.body.classList.remove("gesturing");
   requestAnimationFrame(() => { app.style.transition = ""; });
+  schedulePeeks();
 }
-const EASE = "cubic-bezier(.25,.85,.3,1)";
+const EASE = "cubic-bezier(.22,.9,.28,1)";
 document.addEventListener("touchstart", (e) => {
   gst = null;
-  if (e.touches.length !== 1 || sheet.open || document.getElementById("lock")) return;
-  const t = e.touches[0], base = { x: t.clientX, y: t.clientY, lx: t.clientX, lt: performance.now(), v: 0, axis: null };
+  if (e.touches.length !== 1 || sheet.open || document.getElementById("lock") || document.querySelector("dialog.ask[open]")) return;
+  const t = e.touches[0], base = { x: t.clientX, y: t.clientY, lx: t.clientX, lt: performance.now(), v: 0, axis: null, raf: 0, dx: 0 };
+  if (e.target.closest && e.target.closest(".reo-handle, input, textarea, select")) return;
   if (menu.open) { if (e.target.closest && e.target.closest("#menu") && !e.target.closest(".m-ctx")) gst = { ...base, kind: "menu" }; return; }
   if (t.clientX <= EDGE) { gst = { ...base, kind: "edge" }; return; }
-  if (!swipePage() || e.target.closest("input, textarea, select, .tabs, .chips, .chart svg, .ch-switch, .ag-week")) return;
+  if (!swipePage() || e.target.closest(".tabs, .chips, .chart svg, .ch-switch, .ag-week")) return;
   gst = { ...base, kind: "page" };
 }, { passive: true });
 document.addEventListener("touchmove", (e) => {
@@ -2051,20 +2205,32 @@ document.addEventListener("touchmove", (e) => {
   if (!g) return;
   const t = e.touches[0], dx = t.clientX - g.x, dy = t.clientY - g.y, now = performance.now();
   if (!g.axis) {
-    if (Math.abs(dx) < 7 && Math.abs(dy) < 7) return;
+    if (Math.abs(dx) < 6 && Math.abs(dy) < 6) return;
     g.axis = Math.abs(dx) > Math.abs(dy) ? "x" : "y";
     if (g.axis === "y" || (g.kind === "edge" && dx < 0) || (g.kind === "menu" && dx > 0)) { gst = null; return; }
     startDrag(g);
   }
   if (e.cancelable) e.preventDefault();
-  if (now - g.lt > 0) g.v = 0.7 * ((t.clientX - g.lx) / (now - g.lt)) + 0.3 * g.v;
-  g.lx = t.clientX; g.lt = now;
-  moveDrag(g, dx);
+  if (now - g.lt > 4) { g.v = 0.6 * ((t.clientX - g.lx) / (now - g.lt)) + 0.4 * g.v; g.lx = t.clientX; g.lt = now; }
+  g.dx = dx;
+  // Une seule mise à jour par image affichée : le geste suit l'écran sans à-coups.
+  if (!g.raf) g.raf = requestAnimationFrame(() => { g.raf = 0; moveDrag(g, g.dx); });
 }, { passive: false });
-document.addEventListener("touchend", () => { const g = gst; gst = null; if (g && g.axis === "x") endDrag(g); }, { passive: true });
-document.addEventListener("touchcancel", () => { const g = gst; gst = null; if (g && g.axis === "x") { g.v = 0; g.d = 0; endDrag(g, true); } }, { passive: true });
+const finishTouch = (cancel, e) => {
+  const g = gst; gst = null;
+  if (!g || g.axis !== "x") return;
+  const ct = e && e.changedTouches && e.changedTouches[0];
+  if (ct && !cancel) g.dx = ct.clientX - g.x; // position finale du doigt
+  if (g.raf) { cancelAnimationFrame(g.raf); g.raf = 0; }
+  moveDrag(g, g.dx);
+  if (cancel) g.v = 0;
+  endDrag(g, cancel);
+};
+document.addEventListener("touchend", (e) => finishTouch(false, e), { passive: true });
+document.addEventListener("touchcancel", (e) => finishTouch(true, e), { passive: true });
 function startDrag(g) {
   g.W = window.innerWidth;
+  document.body.classList.add("gesturing");
   if (g.kind === "page") {
     app.classList.remove("in-left", "in-right", "in-fade", "in-from-left", "in-from-right");
     app.style.transition = "none";
@@ -2074,6 +2240,7 @@ function startDrag(g) {
     menu.classList.add("drag");
     menu.style.transition = "none";
     g.mw = menu.getBoundingClientRect().width || Math.min(g.W * 0.84, 320);
+    if (g.kind === "edge") menu.style.transform = `translate3d(${-g.mw}px,0,0)`;
   }
 }
 function moveDrag(g, dx) {
@@ -2082,7 +2249,7 @@ function moveDrag(g, dx) {
     if (other) other.box.style.visibility = "hidden";
     const d = p ? dx : dx * 0.22; // résistance quand il n'y a rien de ce côté
     app.style.transform = `translate3d(${d}px,0,0)`;
-    if (p) { p.box.style.visibility = "visible"; p.box.style.transform = `translate3d(${d + dir * g.W}px,0,0)`; }
+    if (p) { p.box.style.visibility = "visible"; p.box.style.transition = "none"; p.box.style.transform = `translate3d(${d + dir * g.W}px,0,0)`; }
     g.d = d; g.dir = dir;
   } else {
     const off = g.kind === "edge" ? Math.min(0, -g.mw + dx) : Math.min(0, dx);
@@ -2091,34 +2258,43 @@ function moveDrag(g, dx) {
   }
 }
 function endDrag(g, cancel) {
+  const done = () => document.body.classList.remove("gesturing");
   if (g.kind === "page") {
     const p = g.peeks && g.peeks[g.dir], W = g.W;
-    const fast = Math.abs(g.v) > 0.45 && Math.sign(g.v) === -g.dir && Math.abs(g.d) > 24;
-    const commit = !cancel && p && (Math.abs(g.d) > W * 0.3 || fast);
-    const dur = REDUCED ? 0 : commit ? Math.max(180, Math.min(320, ((W - Math.abs(g.d)) / Math.max(0.8, Math.abs(g.v))) | 0)) : 280;
+    const fast = Math.abs(g.v) > 0.35 && Math.sign(g.v) === -g.dir && Math.abs(g.d) > 20;
+    const commit = !cancel && p && (Math.abs(g.d) > W * 0.28 || fast);
+    const left = commit ? W - Math.abs(g.d) : Math.abs(g.d);
+    const dur = REDUCED ? 0 : Math.round(Math.max(160, Math.min(300, left / Math.max(1.4, Math.abs(g.v) * 1.1))));
     const tr = `transform ${dur}ms ${EASE}`;
     if (commit) {
       app.style.transition = tr; p.box.style.transition = tr;
       app.style.transform = `translate3d(${-g.dir * W}px,0,0)`;
       p.box.style.transform = "translate3d(0,0,0)";
-      setTimeout(() => adoptPeek(g, p), dur + 10);
+      setTimeout(() => adoptPeek(g, p), dur + 16);
     } else {
       app.style.transition = tr; app.style.transform = "";
       for (const k of Object.keys(g.peeks || {})) { const q = g.peeks[k]; if (q) { q.box.style.transition = tr; q.box.style.transform = `translate3d(${Number(k) * W}px,0,0)`; } }
-      setTimeout(() => { app.style.transition = ""; clearPeeks(g); }, dur + 20);
+      setTimeout(() => {
+        app.style.transition = "";
+        // Les pages préparées repartent en réserve pour le prochain glissement.
+        for (const k of Object.keys(g.peeks || {})) { const q = g.peeks[k]; if (q) { q.box.style.visibility = "hidden"; if (q.ver === dataVer && !peekCache[k]) peekCache[k] = q; else q.box.remove(); } }
+        g.peeks = {};
+        done();
+      }, dur + 20);
     }
     return;
   }
   const w = g.mw, opening = g.kind === "edge";
-  const keepOpen = opening ? (!cancel && (g.off > -w * 0.6 || g.v > 0.4)) : !(g.off < -w * 0.3 || g.v < -0.4);
-  const tr = `transform ${REDUCED ? 0 : 260}ms ${EASE}`;
-  menu.style.transition = tr;
+  const keepOpen = opening ? (!cancel && (g.off > -w * 0.65 || g.v > 0.3)) : !(g.off < -w * 0.3 || g.v < -0.3);
+  const dist = keepOpen ? Math.abs(g.off) : w + g.off;
+  const dur = REDUCED ? 0 : Math.round(Math.max(150, Math.min(280, dist / Math.max(1.4, Math.abs(g.v) * 1.1))));
+  menu.style.transition = `transform ${dur}ms ${EASE}`;
   if (keepOpen) {
     menu.style.transform = "translate3d(0,0,0)";
-    setTimeout(() => { menu.classList.remove("drag"); menu.style.transform = ""; menu.style.transition = ""; }, 270);
+    setTimeout(() => { menu.classList.remove("drag"); menu.style.transform = ""; menu.style.transition = ""; done(); }, dur + 10);
   } else {
     menu.style.transform = `translate3d(${-w - 8}px,0,0)`;
-    setTimeout(() => menu.close(), 260);
+    setTimeout(() => { menu.close(); done(); }, dur);
   }
 }
 
@@ -2230,9 +2406,7 @@ function showLock(auto) {
   return true;
 }
 async function forgotPin() {
-  if (!confirm("Sans ton code, la seule solution est d'effacer toutes les données de cet appareil, puis de restaurer une sauvegarde. Continuer ?")) return;
-  const w = prompt("Écris EFFACER pour tout supprimer de cet appareil.");
-  if (!w || w.trim().toUpperCase() !== "EFFACER") return;
+  if (!(await ask({ title: "Code oublié", text: "Sans ton code, la seule solution est d'effacer toutes les données de cet appareil, puis de restaurer une sauvegarde iCloud. Écris EFFACER pour confirmer.", ok: "Tout effacer", typeToConfirm: "EFFACER" }))) return;
   try { localStorage.removeItem(KEY); localStorage.removeItem(LOCK_KEY); } catch (e) {}
   try { await idbClear(); } catch (e) {}
   location.reload();
@@ -2350,8 +2524,8 @@ function copiesCard() {
       rows.push(h("div", { class: "row static" }, h("span", { class: "main" }, h("span", { class: "name", text: capFirst(dayName(dateOf(iso))) }),
         h("span", { class: "sub", text: `${n} opération${n > 1 ? "s" : ""}` })),
         h("button", { class: "link", type: "button", text: "Revenir à ce jour", onclick: async () => {
-          if (!confirm(`Remplacer tes données actuelles par la copie du ${niceDate(iso)} ?`)) return;
-          try { data = clean(JSON.parse(await idbGet(k))); save(); go("#/", "fade"); toast("Données du " + niceDate(iso) + " restaurées"); }
+          if (!(await ask({ title: `Revenir au ${niceDate(iso)} ?`, text: "Tes données actuelles seront remplacées par cette copie. Fais une sauvegarde avant si tu as un doute.", ok: "Remplacer", danger: false, icon: "info" }))) return;
+          try { data = clean(JSON.parse(await idbGet(k))); loadBroken = false; save(); go("#/", "fade"); toast("Données du " + niceDate(iso) + " restaurées"); }
           catch (e) { alert("Cette copie est illisible."); }
         } })));
     }
@@ -2559,14 +2733,16 @@ function agendaBlock() {
   }));
   const shift = (k) => { const d = dateOf(sel); d.setDate(d.getDate() + 7 * k); agendaDay = isoOf(d); refresh(); };
   const list = evOn(sel);
-  const evRow = (e, withDate) => h("button", { type: "button", class: "ag-ev", onclick: () => eventSheet(e) },
-    h("span", { class: "ag-time num" }, h("strong", { text: withDate ? niceDate(e.date) : e.start || "Journée" }), h("span", { text: withDate ? e.start || "" : e.end ? "→ " + e.end : "" })),
-    h("span", { class: "ag-body" }, h("span", { class: "ag-title", text: e.title }), e.place ? h("span", { class: "ag-place", text: e.place }) : null));
+  const evRow = (e, withDate) => h("div", { class: "ag-evw" },
+    h("button", { type: "button", class: "ag-ev", onclick: () => eventSheet(e) },
+      h("span", { class: "ag-time num" }, h("strong", { text: withDate ? niceDate(e.date) : e.start || "Journée" }), h("span", { text: withDate ? e.start || "" : e.end ? "→ " + e.end : "" })),
+      h("span", { class: "ag-body" }, h("span", { class: "ag-title", text: e.title }), e.place ? h("span", { class: "ag-place", text: e.place }) : null)),
+    e.place ? routeLink(e.place) : null);
   const next = data.events.filter((e) => e.date > sel).sort(evSort).slice(0, 3);
   card = h("section", { class: "card agenda" },
     h("div", { class: "card-head" }, h("h2", { text: "Agenda" }),
-      h("div", { class: "cal-nav" },
-        sel !== today ? h("button", { type: "button", class: "link small", text: "Aujourd'hui", onclick: () => { agendaDay = null; refresh(); } }) : null,
+      h("div", { class: "ag-nav" },
+        sel !== today ? h("button", { type: "button", class: "ag-today", text: "Aujourd'hui", onclick: () => { agendaDay = null; refresh(); } }) : null,
         h("button", { type: "button", class: "round", "aria-label": "Semaine précédente", text: "‹", onclick: () => shift(-1) }),
         h("button", { type: "button", class: "round", "aria-label": "Semaine suivante", text: "›", onclick: () => shift(1) }))),
     strip,
@@ -2616,10 +2792,12 @@ function eventSheet(e, presetDate) {
     h("div", { class: "ev-times" }, h("label", { class: "field" }, h("span", { text: "Début" }), start), h("label", { class: "field" }, h("span", { text: "Fin" }), end)),
     h("label", { class: "field" }, h("span", { text: "Lieu" }), place),
     h("label", { class: "field" }, h("span", { text: "Note" }), note),
-    sheetButtons("Enregistrer", editing ? h("button", { class: "btn danger", type: "button", text: "Supprimer", onclick: () => {
-      if (!confirm("Supprimer ce rendez-vous ?")) return;
-      data.events = data.events.filter((x) => x !== e); save(); closeSheet(); render("fade"); toast("Rendez-vous supprimé");
+    sheetButtons("Enregistrer", editing ? h("button", { class: "btn danger", type: "button", text: "Supprimer", onclick: async () => {
+      if (!(await ask({ title: "Supprimer ce rendez-vous ?", text: `« ${e.title} ». Il reste 30 jours dans la corbeille.` }))) return;
+      const entry = trashPut("event", e, e.title);
+      data.events = data.events.filter((x) => x !== e); closeSheet(); trashed(entry, "Rendez-vous supprimé");
     } }) : null),
+    editing && e.place ? routeLink(e.place) : null,
     editing ? h("button", { type: "button", class: "link", text: "Ajouter au calendrier de l'iPhone (avec rappel)", onclick: () => shareFile(new File([icsText(e)], "rendez-vous.ics", { type: "text/calendar" })) }) : null);
   form.addEventListener("submit", (ev) => {
     ev.preventDefault();
@@ -2629,20 +2807,396 @@ function eventSheet(e, presetDate) {
     const s0 = isTime(start.value) ? start.value : "", e0 = isTime(end.value) ? end.value : "";
     if (s0 && e0 && e0 <= s0) { err.textContent = "La fin doit être après le début."; return; }
     const fields = { title: t, date: date.value, start: s0, end: s0 ? e0 : "", place: place.value.trim().slice(0, 80), note: note.value.trim().slice(0, 300) };
-    if (editing) Object.assign(e, fields); else data.events.push({ id: uid(), ...fields });
+    const evId = editing ? e.id : uid();
+    if (editing) Object.assign(e, fields); else data.events.push({ id: evId, ...fields });
     if (!save()) { err.textContent = "Impossible d'enregistrer : stockage plein ou bloqué."; return; }
     agendaDay = fields.date;
-    closeSheet(); render("fade"); toast(editing ? "Rendez-vous modifié" : "Rendez-vous ajouté");
+    closeSheet(); render("fade");
+    toast(editing ? "Rendez-vous modifié" : "Rendez-vous ajouté", false, editing ? null : { label: "Annuler", fn: () => { data.events = data.events.filter((x) => x.id !== evId); save(); render("fade"); } });
   });
   openSheet(form);
   if (!editing) setTimeout(() => title.focus(), 60);
 }
 
+// ---------- Net en poche ----------
+// Ce qui arrive vraiment sur ton compte : revenus − dépenses − investi − URSSAF (et impôt libératoire si tu l'as choisi).
+const vlOf = (id) => { const x = sectionById(id); return x ? x.vl || 0 : 0; };
+const pocketOf = (ops) => totals(ops).net - urssafOf(ops);
+const pocketOp = (o) => (o.type === "rev" ? Math.round(o.cents * (1 - (rateOf(o.sectionId, o.date) + vlOf(o.sectionId)) / 100)) : -o.cents);
+
+// ---------- Icônes ----------
+function xIcon() {
+  return s("svg", { viewBox: "0 0 20 20", width: "18", height: "18", "aria-hidden": "true" },
+    s("path", { d: "M5 5l10 10M15 5L5 15", stroke: "currentColor", "stroke-width": "2", "stroke-linecap": "round" }));
+}
+function barsIcon() {
+  return s("svg", { viewBox: "0 0 20 20", width: "20", height: "20", "aria-hidden": "true" },
+    s("path", { d: "M4 6h12M4 10h12M4 14h12", stroke: "currentColor", "stroke-width": "1.8", "stroke-linecap": "round" }));
+}
+function trashIcon(size) {
+  return s("svg", { viewBox: "0 0 24 24", width: String(size || 22), height: String(size || 22), "aria-hidden": "true" },
+    s("path", { d: "M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 002 2h6a2 2 0 002-2l1-12M9 7V4h6v3", fill: "none", stroke: "currentColor", "stroke-width": "1.8", "stroke-linecap": "round", "stroke-linejoin": "round" }));
+}
+function boxIcon(size) {
+  return s("svg", { viewBox: "0 0 24 24", width: String(size || 22), height: String(size || 22), "aria-hidden": "true" },
+    s("path", { d: "M3 7h18v3H3zM5 10v9h14v-9M10 14h4", fill: "none", stroke: "currentColor", "stroke-width": "1.8", "stroke-linecap": "round", "stroke-linejoin": "round" }));
+}
+function penIcon() {
+  return s("svg", { viewBox: "0 0 24 24", width: "20", height: "20", "aria-hidden": "true" },
+    s("path", { d: "M4 20h4L19 9l-4-4L4 16v4zM14 6l4 4", fill: "none", stroke: "currentColor", "stroke-width": "1.8", "stroke-linecap": "round", "stroke-linejoin": "round" }));
+}
+function tipIcon(kind) {
+  if (kind === "warn") return s("svg", { viewBox: "0 0 24 24", width: "18", height: "18", "aria-hidden": "true" },
+    s("path", { d: "M12 3l10 18H2z", fill: "currentColor" }), s("path", { d: "M12 10v5M12 18v.5", stroke: "#fff", "stroke-width": "2.2", "stroke-linecap": "round" }));
+  return s("svg", { viewBox: "0 0 24 24", width: "18", height: "18", "aria-hidden": "true" },
+    s("circle", { cx: "12", cy: "12", r: "10", fill: "currentColor" }), s("path", { d: "M12 11v6M12 7.5v.5", stroke: "#fff", "stroke-width": "2.2", "stroke-linecap": "round" }));
+}
+// Petite info repliée : une icône et deux ou trois mots, le détail s'ouvre au toucher.
+function tip(kind, label, text) {
+  const bubble = h("p", { class: "tip-text", hidden: true, text });
+  const btn = h("button", { type: "button", class: "tip tip-" + kind, "aria-expanded": "false" }, tipIcon(kind), label ? h("span", { text: label }) : null);
+  btn.addEventListener("click", () => { const open = bubble.hidden; bubble.hidden = !open; btn.setAttribute("aria-expanded", String(open)); });
+  return h("div", { class: "tipwrap" }, btn, bubble);
+}
+
+// ---------- Fenêtre de confirmation ----------
+// Une vraie fenêtre, pas l'alerte grise du navigateur. Le bouton sûr (Annuler) est sélectionné par défaut.
+function ask({ title, text, ok = "Supprimer", cancel = "Annuler", danger = true, icon = "trash", typeToConfirm = "" }) {
+  return new Promise((resolve) => {
+    const dlg = h("dialog", { class: "ask", "aria-labelledby": "ask-title" });
+    let done = false;
+    const finish = (v) => {
+      if (done) return;
+      done = true;
+      dlg.classList.add("out");
+      setTimeout(() => { try { dlg.close(); } catch (e) {} dlg.remove(); }, REDUCED ? 0 : 160);
+      resolve(v);
+    };
+    const okBtn = h("button", { class: "btn " + (danger ? "danger-solid" : "primary"), type: "button", text: ok, onclick: () => finish(true) });
+    const cancelBtn = h("button", { class: "btn", type: "button", text: cancel, onclick: () => finish(false) });
+    let input = null;
+    if (typeToConfirm) {
+      input = h("input", { class: "ask-input", autocomplete: "off", autocapitalize: "characters", "aria-label": `Écris ${typeToConfirm} pour confirmer`, placeholder: typeToConfirm });
+      okBtn.disabled = true;
+      input.addEventListener("input", () => { okBtn.disabled = input.value.trim().toUpperCase() !== typeToConfirm; });
+    }
+    dlg.append(h("div", { class: "ask-in" },
+      h("div", { class: "ask-ic" + (danger ? " danger" : "") }, icon === "box" ? boxIcon(26) : icon === "info" ? tipIcon("info") : trashIcon(26)),
+      h("h2", { id: "ask-title", text: title }),
+      text ? h("p", { text }) : null,
+      input,
+      h("div", { class: "ask-btns" }, cancelBtn, okBtn)));
+    dlg.addEventListener("cancel", (e) => { e.preventDefault(); finish(false); });
+    dlg.addEventListener("click", (e) => { if (e.target === dlg) finish(false); });
+    document.body.append(dlg);
+    dlg.showModal();
+    (input || cancelBtn).focus();
+  });
+}
+
+// ---------- Corbeille : tout ce qui est supprimé se récupère pendant 30 jours ----------
+const TRASH_DAYS = 30;
+function trashPut(kind, item, label, extra) {
+  const entry = { id: uid(), kind, at: new Date().toISOString(), label: String(label || TRASH_KINDS[kind]).slice(0, 120),
+    item: JSON.parse(JSON.stringify(item)), extra: extra ? JSON.parse(JSON.stringify(extra)) : null };
+  data.trash.unshift(entry);
+  data.trash = data.trash.slice(0, 500);
+  return entry;
+}
+function trashRestore(t) {
+  if (!data.trash.includes(t)) return false;
+  data.trash = data.trash.filter((x) => x !== t);
+  const ex = t.extra || {};
+  const it = t.item;
+  if (t.kind === "op") (ex.pending ? data.pending : data.ops).push(it);
+  else if (t.kind === "section") {
+    if (data.sections.some((x) => norm(x.name) === norm(it.name))) it.name = (it.name + " (restaurée)").slice(0, 40);
+    data.sections.push(it);
+    data.ops.push(...(ex.ops || [])); data.pending.push(...(ex.pending || []));
+    data.recurring.push(...(ex.recurring || [])); data.notesList.push(...(ex.notes || []));
+  } else if (t.kind === "goal") data.goals.push(it);
+  else if (t.kind === "recurring") data.recurring.push(it);
+  else if (t.kind === "event") data.events.push(it);
+  else if (t.kind === "note") data.notesList.push(it);
+  else if (t.kind === "contrib") { const g = data.goals.find((x) => x.id === ex.goalId); if (g) g.contribs.push(it); }
+  data = clean(JSON.parse(JSON.stringify(data))); // tout repasse par la vérification
+  save();
+  return true;
+}
+// Après une suppression : message avec « Annuler » pendant quelques secondes.
+function trashed(entry, msg) {
+  save(); render("fade");
+  toast(msg + ". Dans la corbeille 30 jours.", true, { label: "Annuler", fn: () => { if (trashRestore(entry)) { render("fade"); toast("Restauré"); } } });
+}
+function trashView() {
+  const view = [...pageHeader("Corbeille"), h("p", { class: "lead", text: `Ce que tu supprimes reste ici ${TRASH_DAYS} jours. Tu peux le remettre en place, ou le supprimer pour de bon.` })];
+  if (!data.trash.length) { view.push(h("div", { class: "empty" }, h("p", { text: "La corbeille est vide." }))); return view; }
+  view.push(h("div", { class: "group" }, data.trash.map((t) => {
+    const days = Math.max(0, TRASH_DAYS - Math.floor((Date.now() - Date.parse(t.at)) / 86400000));
+    return h("div", { class: "row static trash-row" },
+      h("span", { class: "main" }, h("span", { class: "name", text: t.label }),
+        h("span", { class: "sub", text: `${TRASH_KINDS[t.kind] || ""}, supprimé le ${niceDate(t.at.slice(0, 10))}, encore ${days} jour${days > 1 ? "s" : ""}` })),
+      h("div", { class: "trash-btns" },
+        h("button", { class: "btn small-btn", type: "button", text: "Restaurer", onclick: () => { trashRestore(t); render("fade"); toast("Restauré"); } }),
+        h("button", { class: "round danger-round", type: "button", "aria-label": "Supprimer pour de bon : " + t.label, onclick: async () => {
+          if (!(await ask({ title: "Supprimer pour de bon ?", text: `« ${t.label} » ne pourra plus être récupéré.`, ok: "Supprimer définitivement" }))) return;
+          data.trash = data.trash.filter((x) => x !== t); save(); render("fade"); toast("Supprimé définitivement");
+        } }, trashIcon(18))));
+  })));
+  view.push(h("button", { class: "btn danger", type: "button", text: "Vider la corbeille", onclick: async () => {
+    if (!(await ask({ title: "Vider la corbeille ?", text: `${data.trash.length} élément${data.trash.length > 1 ? "s" : ""} seront supprimés pour de bon.`, ok: "Tout supprimer", typeToConfirm: "VIDER" }))) return;
+    data.trash = []; save(); render("fade"); toast("Corbeille vidée");
+  } }));
+  return view;
+}
+
+// ---------- Notes, comme l'appli Notes de l'iPhone ----------
+let notesFilter = "all", notesQuery = "";
+const noteTitle = (n) => ((n.body.split("\n").find((l) => l.trim()) || "Nouvelle note").trim().slice(0, 80));
+const notePreview = (n) => { const ls = n.body.split("\n").filter((l) => l.trim()); return (ls[1] || "").trim().slice(0, 90); };
+function noteWhen(isoTime) {
+  const d = new Date(isoTime);
+  if (isoOf(d) === todayISO()) return pad(d.getHours()) + ":" + pad(d.getMinutes());
+  return niceDate(isoOf(d));
+}
+function noteRow(n, showSec) {
+  const sec = n.sectionId ? sectionById(n.sectionId) : null;
+  return h("button", { type: "button", class: "note-row", onclick: () => noteSheet(n) },
+    h("span", { class: "note-t", text: noteTitle(n) }),
+    h("span", { class: "note-s" }, h("span", { class: "note-d num", text: noteWhen(n.updated) }), h("span", { text: notePreview(n) || "Pas de texte en plus" })),
+    showSec && sec ? h("span", { class: "note-sec" }, secDot(sec, "sw"), sec.name) : null);
+}
+function notesGroups(list, showSec) {
+  const sorted = [...list].sort((a, b) => (a.updated < b.updated ? 1 : -1));
+  const today = todayISO(), week = isoOf(new Date(Date.now() - 7 * 86400000));
+  const groups = [["Aujourd'hui", (n) => n.updated.slice(0, 10) === today], ["7 derniers jours", (n) => n.updated.slice(0, 10) >= week], ["Plus tôt", () => true]];
+  const out = [], used = new Set();
+  for (const [title, test] of groups) {
+    const g = sorted.filter((n) => !used.has(n) && test(n));
+    g.forEach((n) => used.add(n));
+    if (g.length) out.push(h("h3", { class: "note-group", text: title }), h("div", { class: "notes-list" }, g.map((n) => noteRow(n, showSec))));
+  }
+  return out;
+}
+function notesView() {
+  const newBtn = h("button", { type: "button", class: "round note-new", "aria-label": "Nouvelle note",
+    onclick: () => noteSheet(null, notesFilter === "all" || notesFilter === "gen" ? "" : notesFilter) }, penIcon());
+  const view = [...pageHeader("Notes", newBtn)];
+  if (notesFilter !== "all" && notesFilter !== "gen" && !sectionById(notesFilter)) notesFilter = "all";
+  const search = h("input", { type: "search", class: "note-search", placeholder: "Rechercher", "aria-label": "Rechercher dans les notes", value: notesQuery });
+  const listBox = h("div");
+  const paint = () => {
+    const q = norm(notesQuery.trim());
+    const list = data.notesList.filter((n) => (notesFilter === "all" || (notesFilter === "gen" ? !n.sectionId : n.sectionId === notesFilter)) && (!q || norm(n.body).includes(q)));
+    listBox.replaceChildren(...(list.length ? notesGroups(list, notesFilter === "all") : [h("div", { class: "empty" },
+      h("p", { text: q ? "Aucune note ne contient ce mot." : "Aucune note ici. Touche le crayon pour en écrire une." }))]));
+  };
+  search.addEventListener("input", () => { notesQuery = search.value; paint(); });
+  const chip = (k, label, dot) => h("button", { type: "button", class: "chip", "aria-pressed": String(notesFilter === k), onclick: () => { notesFilter = k; render("fade"); } }, dot || null, label);
+  view.push(search, h("div", { class: "chips", role: "group", "aria-label": "Filtrer les notes" },
+    chip("all", "Toutes"), chip("gen", "Générales"), liveSecs().map((sec) => chip(sec.id, sec.name, secDot(sec, "sw")))), listBox);
+  paint();
+  return view;
+}
+function activityNotes(sec) {
+  const list = data.notesList.filter((n) => n.sectionId === sec.id);
+  return [h("button", { type: "button", class: "add-act note-add", onclick: () => noteSheet(null, sec.id) }, penIcon(), h("span", { text: "Nouvelle note" })),
+    ...(list.length ? notesGroups(list, false) : [h("p", { class: "muted small", text: "Aucune note pour cette activité. Écris ce qui s'est passé, tes idées, tes contacts…" })])];
+}
+// Éditeur : enregistrement automatique pendant que tu écris ; une note vide disparaît toute seule.
+function noteSheet(n, presetSec) {
+  let note = n;
+  const ta = h("textarea", { class: "note-ta", maxlength: "20000", "aria-label": "Texte de la note", placeholder: "Première ligne = titre", value: n ? n.body : "" });
+  const sel = h("select", { class: "note-sel", "aria-label": "Activité de la note" },
+    h("option", { value: "", text: "Note générale" }), liveSecs().map((x) => h("option", { value: x.id, text: x.name })));
+  sel.value = n ? n.sectionId : presetSec || "";
+  const status = h("span", { class: "note-status", "aria-live": "polite", text: n ? "Modifiée " + noteWhen(n.updated) : "" });
+  let timer = null, changed = false;
+  const commit = () => {
+    const body = ta.value.replace(/\s+$/, "");
+    if (!note && !body.trim()) return;
+    const now = new Date().toISOString();
+    if (!note) { note = { id: uid(), sectionId: "", body: "", created: now, updated: now }; data.notesList.push(note); }
+    note.body = body.slice(0, 20000); note.sectionId = sectionById(sel.value) ? sel.value : ""; note.updated = now;
+    changed = true;
+    status.textContent = save() ? "Enregistré" : "Impossible d'enregistrer";
+  };
+  ta.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(commit, 350); });
+  sel.addEventListener("change", () => { if (note || ta.value.trim()) commit(); });
+  const del = h("button", { type: "button", class: "round danger-round", "aria-label": "Supprimer la note", onclick: async () => {
+    clearTimeout(timer); commit();
+    if (!note) { closeSheet(); return; }
+    if (!(await ask({ title: "Supprimer cette note ?", text: "Elle restera 30 jours dans la corbeille." }))) return;
+    const entry = trashPut("note", note, noteTitle(note));
+    data.notesList = data.notesList.filter((x) => x !== note);
+    note = null; changed = false;
+    closeSheet(); trashed(entry, "Note supprimée");
+  } }, trashIcon(18));
+  sheet.addEventListener("close", () => {
+    clearTimeout(timer);
+    if (ta.value.trim() || note) commit();
+    if (note && !note.body.trim()) { data.notesList = data.notesList.filter((x) => x !== note); save(); }
+    if (changed) render(null);
+  }, { once: true });
+  openSheet(h("div", { class: "note-ed" },
+    h("div", { class: "note-bar" }, sel, status, del),
+    ta), "note-sheet");
+  setTimeout(() => { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); }, 80);
+}
+
+// ---------- Objectifs : des couleurs à eux ----------
+// Ni le néon (le total), ni le premium (les activités principales) : des dégradés lumineux, réservés aux objectifs.
+const GOAL_TONES = [
+  ["#FF6A88", "linear-gradient(135deg,#FFB199 0%,#FF6A88 100%)", "Aurore"],
+  ["#7C5CFF", "linear-gradient(135deg,#B9A7FF 0%,#7C5CFF 100%)", "Lavande"],
+  ["#13B3A1", "linear-gradient(135deg,#7BEBD9 0%,#13B3A1 100%)", "Lagon"],
+  ["#FF9F1C", "linear-gradient(135deg,#FFD66B 0%,#FF9F1C 100%)", "Soleil"],
+  ["#2F8CFF", "linear-gradient(135deg,#9AD4FF 0%,#2F8CFF 100%)", "Ciel"],
+  ["#E040A0", "linear-gradient(135deg,#FF9AD5 0%,#E040A0 100%)", "Orchidée"]];
+const goalGrad = (hex) => { const t = GOAL_TONES.find((x) => x[0].toLowerCase() === String(hex).toLowerCase()); return t ? t[1] : `linear-gradient(135deg, ${hex}, ${hex})`; };
+function goalDot(g) { const d = h("span", { class: "gdot", "aria-hidden": "true" }); d.style.background = goalGrad(g.color); return d; }
+function goalTonePicker(current) {
+  const name = "gt-" + uid();
+  return h("div", { class: "colors gtones", role: "radiogroup", "aria-label": "Couleur de l'objectif" },
+    GOAL_TONES.map(([hex, grad, label]) => {
+      const dot = h("span"); dot.style.background = grad;
+      return h("label", { "aria-label": label }, h("input", { type: "radio", name, value: hex, checked: hex === current }), dot);
+    }));
+}
+
+// ---------- Activités : épinglées en premier, ordre au choix ----------
+// La poignée (trois barres) se tire vers le haut ou le bas ; au clavier, flèches haut et bas.
+function moveSection(id, toIndexInLive) {
+  const live = liveSecs().map((x) => x.id);
+  const from = live.indexOf(id);
+  if (from < 0) return;
+  live.splice(from, 1);
+  live.splice(Math.max(0, Math.min(live.length, toIndexInLive)), 0, id);
+  const archived = data.sections.filter((x) => x.archived);
+  data.sections = live.map((x) => sectionById(x)).concat(archived);
+  save();
+}
+function reorderable(container) {
+  container.querySelectorAll(".reo-handle").forEach((handle) => {
+    const row = handle.closest(".reo-row");
+    handle.addEventListener("keydown", (e) => {
+      if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
+      e.preventDefault();
+      const ids = liveSecs().map((x) => x.id), i = ids.indexOf(row.dataset.id);
+      moveSection(row.dataset.id, i + (e.key === "ArrowUp" ? -1 : 1));
+      render(null);
+      const again = app.querySelector(`.reo-row[data-id="${CSS.escape(row.dataset.id)}"] .reo-handle`);
+      if (again) again.focus();
+    });
+    handle.addEventListener("pointerdown", (e) => {
+      if (e.button > 0) return;
+      e.preventDefault();
+      const rows = Array.from(container.querySelectorAll(".reo-row"));
+      const idx = rows.indexOf(row), rects = rows.map((r) => r.getBoundingClientRect());
+      const step = rects[idx].height;
+      let target = idx, y0 = e.clientY, raf = 0, dy = 0;
+      row.classList.add("lifting"); container.classList.add("sorting");
+      try { handle.setPointerCapture(e.pointerId); } catch (err) {}
+      const paint = () => {
+        raf = 0;
+        row.style.transform = `translate3d(0,${dy}px,0)`;
+        const center = rects[idx].top + rects[idx].height / 2 + dy;
+        target = idx;
+        for (let j = 0; j < rows.length; j++) {
+          if (j === idx) continue;
+          const c = rects[j].top + rects[j].height / 2;
+          if (j > idx && center > c) target = j;
+          if (j < idx && center < c && target === idx) target = j;
+        }
+        rows.forEach((r, j) => {
+          if (j === idx) return;
+          const shift = j > idx && j <= target ? -step : j < idx && j >= target ? step : 0;
+          r.style.transform = shift ? `translate3d(0,${shift}px,0)` : "";
+        });
+      };
+      const move = (ev) => { dy = ev.clientY - y0; if (!raf) raf = requestAnimationFrame(paint); };
+      const up = () => {
+        handle.removeEventListener("pointermove", move);
+        handle.removeEventListener("pointerup", up);
+        handle.removeEventListener("pointercancel", up);
+        if (raf) cancelAnimationFrame(raf);
+        rows.forEach((r) => { r.style.transform = ""; });
+        row.classList.remove("lifting"); container.classList.remove("sorting");
+        if (target !== idx) { moveSection(row.dataset.id, target); render(null); toast("Ordre enregistré"); }
+      };
+      handle.addEventListener("pointermove", move);
+      handle.addEventListener("pointerup", up);
+      handle.addEventListener("pointercancel", up);
+    });
+  });
+}
+
+// ---------- Itinéraire ----------
+// Ouvre Plans sur l'iPhone (Google Maps ailleurs), qui calcule le trajet depuis ta position.
+const mapsUrl = (place) => (/iPhone|iPad|Macintosh/.test(navigator.userAgent)
+  ? "https://maps.apple.com/?daddr=" : "https://www.google.com/maps/dir/?api=1&destination=") + encodeURIComponent(place);
+function routeLink(place) {
+  return h("a", { class: "route-link", href: mapsUrl(place), target: "_blank", rel: "noopener noreferrer" },
+    s("svg", { viewBox: "0 0 24 24", width: "16", height: "16", "aria-hidden": "true" },
+      s("path", { d: "M12 21s-7-6.2-7-11a7 7 0 0114 0c0 4.8-7 11-7 11z", fill: "none", stroke: "currentColor", "stroke-width": "2" }),
+      s("circle", { cx: "12", cy: "10", r: "2.5", fill: "currentColor" })), h("span", { text: "Itinéraire" }));
+}
+
+// ---------- Récurrent : filtré par activité ----------
+let recFilter = "all";
+function recurringView() {
+  const view = [...pageHeader("Récurrent")];
+  if (!data.sections.length) { view.push(firstActivityCard()); return view; }
+  if (!data.recurring.length) {
+    view.push(h("p", { class: "lead", text: "Abonnements, loyer, forfait, salaire… Ajoute-les une fois : ils s'enregistrent tout seuls à chaque échéance." }),
+      h("div", { class: "empty" }, h("p", { text: "Rien pour l'instant." }),
+        h("button", { class: "btn primary", type: "button", text: "Ajouter une opération récurrente", onclick: () => recurringSheet() })));
+    return view;
+  }
+  if (recFilter !== "all" && !sectionById(recFilter)) recFilter = "all";
+  const withRec = liveSecs().filter((x) => data.recurring.some((r) => r.sectionId === x.id));
+  view.push(h("div", { class: "chips", role: "group", "aria-label": "Filtrer par activité" },
+    h("button", { type: "button", class: "chip", "aria-pressed": String(recFilter === "all"), text: "Toutes les activités", onclick: () => { recFilter = "all"; render("fade"); } }),
+    withRec.map((sec) => h("button", { type: "button", class: "chip", "aria-pressed": String(recFilter === sec.id), onclick: () => { recFilter = sec.id; render("fade"); } }, secDot(sec, "sw"), sec.name))));
+  const list = data.recurring.filter((r) => recFilter === "all" || r.sectionId === recFilter);
+  const active = list.filter((r) => !r.paused);
+  const out = active.filter((r) => r.type !== "rev").reduce((a, r) => a + monthlyEq(r), 0);
+  const inn = active.filter((r) => r.type === "rev").reduce((a, r) => a + monthlyEq(r), 0);
+  view.push(h("div", { class: "tiles two" },
+    h("div", { class: "tile" }, h("div", { class: "lab", text: "Sorties fixes" }), h("div", { class: "val num loss", text: "−" + money(out) }), h("span", { class: "delta flat", text: "par mois" })),
+    h("div", { class: "tile" }, h("div", { class: "lab", text: "Entrées fixes" }), h("div", { class: "val num gain", text: "+" + money(inn) }), h("span", { class: "delta flat", text: "par mois" }))));
+  view.push(h("div", { class: "group" }, [...list].sort((a, b) => (a.next < b.next ? -1 : 1)).map((r) => {
+    const sec = sectionById(r.sectionId);
+    const sign = r.type === "rev" ? r.cents : -r.cents;
+    return h("button", { type: "button", class: "row" + (r.paused ? " paused" : ""), onclick: () => recurringSheet(r) },
+      sec ? secDot(sec) : null,
+      h("span", { class: "main" }, h("span", { class: "name" }, r.need ? h("span", { class: "tag tag-need", text: "Obligatoire" }) : null, recName(r)),
+        h("span", { class: "sub", text: r.paused ? "En pause" : `${FREQS[r.freq]}, prochaine le ${niceDate(r.next)}` })),
+      h("span", { class: "amt num " + (r.type === "inv" ? "inv-amt" : tone(sign)), text: signed(sign) }));
+  })));
+  view.push(h("button", { class: "add-act", type: "button", text: "Ajouter une opération récurrente", onclick: () => recurringSheet(null, recFilter === "all" ? null : recFilter) }));
+  return view;
+}
+const recName = (r) => r.label || `${TYPE_LABEL[r.type]}${sectionById(r.sectionId) ? " " + sectionById(r.sectionId).name : ""}`;
+
+// ---------- Conseiller : tout part, notes comprises ----------
+function advisorPayload() {
+  const d = JSON.parse(JSON.stringify(data));
+  delete d.bankSeen; delete d.trash; delete d.bankRules;
+  const notesOf = (sid) => data.notesList.filter((n) => n.sectionId === sid).sort((a, b) => (a.updated < b.updated ? -1 : 1))
+    .map((n) => `[${n.updated.slice(0, 10)}] ${n.body.trim()}`).filter((x) => x.length > 13).join("\n\n");
+  d.notes = notesOf("");
+  for (const x of d.sections) x.notes = notesOf(x.id);
+  return JSON.stringify({ app: "monAppli", version: VERSION, exporteLe: new Date().toISOString(), resume: summaryText().replace(/\nMa question : $/, ""), data: d });
+}
+
 // ---------- Feuilles d'ajout et de modification ----------
 const sheet = document.getElementById("sheet");
-function openSheet(content) {
-  sheet.replaceChildren(h("div", { class: "sheet-in" }, content));
+function openSheet(content, cls) {
+  sheet.className = cls || "";
+  sheet.replaceChildren(h("button", { type: "button", class: "sheet-x", "aria-label": "Fermer", onclick: closeSheet }, xIcon()), h("div", { class: "sheet-in" }, content));
   if (!sheet.open) sheet.showModal();
+  sheet.scrollTop = 0;
 }
 function closeSheet() { if (sheet.open) sheet.close(); }
 sheet.addEventListener("click", (e) => { if (e.target === sheet) closeSheet(); });
@@ -2725,11 +3279,12 @@ function opSheet(op, presetSection) {
     h("label", { class: "check" }, pendingBox, h("span", { text: "Pas encore reçu (vente à confirmer, virement à venir)" })),
     expWrap,
     sheetButtons("Enregistrer", editing ? h("button", { class: "btn danger", type: "button", text: "Supprimer",
-      onclick: () => {
-        if (!confirm("Supprimer cette opération ?")) return;
+      onclick: async () => {
+        if (!(await ask({ title: "Supprimer cette opération ?", text: `${TYPE_LABEL[op.type]} de ${money(op.cents)}${op.label ? " « " + op.label + " »" : ""}. Elle reste 30 jours dans la corbeille.` }))) return;
+        const entry = trashPut("op", op, (op.label || TYPE_LABEL[op.type]) + " " + money(op.cents), { pending: data.pending.includes(op) });
         data.ops = data.ops.filter((x) => x !== op);
         data.pending = data.pending.filter((x) => x !== op);
-        save(); closeSheet(); render("fade"); toast("Opération supprimée");
+        closeSheet(); trashed(entry, "Opération supprimée");
       } }) : null));
   form.addEventListener("input", updateHint);
   form.addEventListener("change", updateHint);
@@ -2750,8 +3305,10 @@ function opSheet(op, presetSection) {
     else data.ops.push({ id, ...fields, rec: op && op.rec ? op.rec : "" });
     if (!save()) { err.textContent = "Impossible d'enregistrer : stockage plein ou bloqué. Fais une sauvegarde."; return; }
     closeSheet(); render("fade");
-    const tip = !pendingBox.checked && !editing && type === "rev" ? goalTip(fields) : "";
-    toast((pendingBox.checked ? "Ajoutée aux opérations à clarifier" : editing ? "Opération modifiée" : "Opération ajoutée") + (tip ? ". " + tip : ""), !!tip);
+    const gtip = !pendingBox.checked && !editing && type === "rev" ? goalTip(fields) : "";
+    // Ajout par erreur ? « Annuler » le retire tout de suite.
+    toast((pendingBox.checked ? "Ajoutée aux opérations à clarifier" : editing ? "Opération modifiée" : "Opération ajoutée") + (gtip ? ". " + gtip : ""), !!gtip,
+      editing ? null : { label: "Annuler", fn: () => { data.ops = data.ops.filter((x) => x.id !== id); data.pending = data.pending.filter((x) => x.id !== id); save(); render("fade"); toast("Ajout annulé"); } });
   });
   openSheet(form);
   updateHint();
@@ -2782,8 +3339,11 @@ function sectionSheet(sec) {
     Object.entries(KINDS).map(([k, v]) => h("label", { class: "kind" },
       h("input", { type: "radio", name: kindName, value: k, checked: (sec ? sec.kind : "service") === k }),
       h("span", { class: "kind-box" }, h("strong", { text: v.label }), h("span", { text: v.hint })))));
-  const preset = sec ? (TAX_PRESETS.some(([v]) => v !== "custom" && Number(v) === sec.rate) ? String(sec.rate) : "custom") : "21.2";
-  const tax = h("select", { "aria-label": "Statut URSSAF" }, TAX_PRESETS.map(([v, l]) => h("option", { value: v, text: l })));
+  const preset = sec ? (TAX_PRESETS.some(([v]) => v !== "custom" && Number(v) === sec.rate) || [12.3, 21.2].includes(sec.rate) ? String(sec.rate) : "custom") : "21.3";
+  const presets = TAX_PRESETS.slice();
+  // Un ancien taux (12,3 % ou 21,2 %) reste choisissable tel quel, pour ne rien changer sans le vouloir.
+  if (sec && [12.3, 21.2].includes(sec.rate)) presets.splice(3, 0, [String(sec.rate), `Ancien taux (${pctText(sec.rate)})`]);
+  const tax = h("select", { "aria-label": "Statut URSSAF" }, presets.map(([v, l]) => h("option", { value: v, text: l })));
   tax.value = preset;
   const custom = h("input", { inputmode: "decimal", autocomplete: "off", placeholder: "Ex. 10,6", "aria-label": "Taux en pourcentage", value: sec && preset === "custom" ? String(sec.rate).replace(".", ",") : "" });
   const customWrap = h("label", { class: "field" }, h("span", { text: "Taux URSSAF (%)" }), custom);
@@ -2801,14 +3361,18 @@ function sectionSheet(sec) {
   const syncPrem = () => { premWrap.hidden = !prem.checked; normalPicker.hidden = prem.checked; };
   prem.addEventListener("change", syncPrem);
   const taxWrap = h("label", { class: "field" }, h("span", { text: "Statut URSSAF (micro-entreprise)" }), tax);
-  const taxHint = h("p", { class: "hint", text: "Vinted avec tes propres affaires : « Pas concerné ». Micro-entreprise : le taux est appliqué à chaque revenu pour te dire quoi garder de côté." });
+  const taxHint = tip("info", "Quel statut choisir ?", "Vinted avec tes propres affaires : « Pas concerné ». Micro-entreprise : le taux (cotisations et formation professionnelle, chiffres 2026) est retiré de chaque revenu pour te donner ton net.");
+  const vlBox = h("input", { type: "checkbox", checked: sec ? !!sec.vl : false });
+  const vlWrap = h("label", { class: "check" }, vlBox, h("span", null, h("strong", { text: "Impôt payé avec l'URSSAF" }),
+    h("span", { class: "sub-hint", text: "Versement libératoire : 1 % sur les ventes, 1,7 % sur les services. Coche seulement si tu as choisi cette option." })));
   let taxTouched = editing;
   tax.addEventListener("change", () => { taxTouched = true; customWrap.hidden = tax.value !== "custom"; });
   const syncKind = () => {
     const k = (kinds.querySelector("input:checked") || {}).value || "service";
     taxWrap.hidden = k === "perso";
     taxHint.hidden = k === "perso";
-    if (!taxTouched) { tax.value = k === "revente" ? "12.3" : k === "perso" ? "0" : "21.2"; customWrap.hidden = true; }
+    if (!taxTouched) { tax.value = k === "revente" ? "12.4" : k === "perso" ? "0" : "21.3"; customWrap.hidden = true; }
+    vlWrap.hidden = k === "perso";
     if (k === "perso") customWrap.hidden = true;
   };
   kinds.addEventListener("change", syncKind);
@@ -2832,7 +3396,7 @@ function sectionSheet(sec) {
     h("label", { class: "field" }, h("span", { text: "Nom" }), name),
     err,
     h("div", { class: "field" }, h("span", { text: "Quel genre d'activité ?" }), kinds),
-    taxWrap, customWrap, whenWrap,
+    taxWrap, customWrap, whenWrap, vlWrap,
     taxHint,
     h("label", { class: "check premium-check" }, prem, h("span", null, h("strong", { text: "Activité principale" }), h("span", { class: "sub-hint", text: "Pour tes activités de long terme : couleur premium (or, argent, écaille…) et suppression protégée par une double confirmation." }))),
     premWrap, normalPicker,
@@ -2856,7 +3420,7 @@ function sectionSheet(sec) {
     }
     const pk = prem.checked ? ((premPicker.querySelector("input:checked") || {}).value || "gold") : "";
     const fields = { name: n, color: pk && PREMIUM[pk] ? PREMIUM[pk].hex : pickedColor(form), premium: PREMIUM[pk] ? pk : "", pinned: pin.checked,
-      kind: Object.keys(KINDS).includes(kind) ? kind : "service", rate };
+      kind: Object.keys(KINDS).includes(kind) ? kind : "service", rate, vl: kind !== "perso" && vlBox.checked ? (kind === "revente" ? 1 : 1.7) : 0 };
     let msg = editing ? "Activité modifiée" : "Activité créée";
     if (editing) {
       if (rate !== sec.rate) {
@@ -2892,12 +3456,13 @@ function goalSheet(g) {
     err,
     h("label", { class: "field" }, h("span", { text: "Date limite" }), deadline),
     editing ? null : h("label", { class: "field" }, h("span", { text: "Déjà mis de côté (facultatif)" }), start),
-    h("div", { class: "field" }, h("span", { text: "Couleur" }), colorPicker(g ? g.color : COLORS[(data.goals.length + 1) % COLORS.length])),
+    h("div", { class: "field" }, h("span", { text: "Couleur" }), goalTonePicker(g ? g.color : GOAL_TONES[data.goals.length % GOAL_TONES.length][0])),
     sheetButtons(editing ? "Enregistrer" : "Créer l'objectif", editing ? h("button", { class: "btn danger", type: "button", text: "Supprimer l'objectif",
-      onclick: () => {
-        if (!confirm(`Supprimer l'objectif « ${g.name} » ?`)) return;
+      onclick: async () => {
+        if (!(await ask({ title: `Supprimer « ${g.name} » ?`, text: "L'objectif et ses versements restent 30 jours dans la corbeille." }))) return;
+        const entry = trashPut("goal", g, g.name);
         data.goals = data.goals.filter((x) => x.id !== g.id);
-        save(); closeSheet(); render("fade");
+        closeSheet(); trashed(entry, "Objectif supprimé");
       } }) : null));
   form.addEventListener("submit", (e) => {
     e.preventDefault();
@@ -2911,8 +3476,10 @@ function goalSheet(g) {
       first = parseAmount(start.value);
       if (first === null) { err.textContent = "Le montant déjà mis de côté n'est pas valide."; start.focus(); return; }
     }
-    if (editing) Object.assign(g, { name: n, target: t, deadline: deadline.value, color: pickedColor(form) });
-    else data.goals.push({ id: uid(), name: n, target: t, deadline: deadline.value, created: todayISO(), color: pickedColor(form),
+    const gc = (form.querySelector(".gtones input:checked") || {}).value;
+    const goalColor = isColor(gc) ? gc : GOAL_TONES[0][0];
+    if (editing) Object.assign(g, { name: n, target: t, deadline: deadline.value, color: goalColor });
+    else data.goals.push({ id: uid(), name: n, target: t, deadline: deadline.value, created: todayISO(), color: goalColor,
       contribs: first ? [{ id: uid(), date: todayISO(), cents: first }] : [] });
     if (!save()) { err.textContent = "Impossible d'enregistrer : stockage plein ou bloqué."; return; }
     closeSheet(); render("fade"); toast(editing ? "Objectif modifié" : "Objectif créé");
@@ -2928,7 +3495,11 @@ function contribSheet(g) {
   const hist = g.contribs.length ? h("div", { class: "group flat" }, [...g.contribs].sort((a, b) => (a.date < b.date ? 1 : -1)).slice(0, 20).map((c) =>
     h("div", { class: "row static" }, h("span", { class: "main" }, h("span", { class: "name num", text: money(c.cents) }), h("span", { class: "sub", text: niceDate(c.date) })),
       h("button", { class: "link danger-link", type: "button", text: "Retirer", "aria-label": `Retirer ${money(c.cents)} du ${niceDate(c.date)}`,
-        onclick: () => { if (!confirm("Retirer ce versement ?")) return; g.contribs = g.contribs.filter((x) => x.id !== c.id); save(); render("fade"); contribSheet(g); } })))) : null;
+        onclick: async () => {
+          if (!(await ask({ title: `Retirer ${money(c.cents)} ?`, text: "Le versement reste 30 jours dans la corbeille.", ok: "Retirer" }))) return;
+          const entry = trashPut("contrib", c, `${money(c.cents)} pour ${g.name}`, { goalId: g.id });
+          g.contribs = g.contribs.filter((x) => x.id !== c.id); closeSheet(); trashed(entry, "Versement retiré");
+        } })))) : null;
   const form = formWith(err,
     h("h2", { id: "sheet-title", text: "Mettre de côté pour « " + g.name + " »" }),
     h("label", { class: "field" }, h("span", { text: "Montant" }), amount),
@@ -2950,10 +3521,12 @@ function contribSheet(g) {
 }
 
 // Petit message de confirmation en bas de l'écran.
-function toast(msg, long) {
-  const t = h("div", { class: "toast" + (long ? " long" : ""), role: "status", text: msg });
+function toast(msg, long, action) {
+  document.querySelectorAll(".toast").forEach((x) => x.remove());
+  const t = h("div", { class: "toast" + (long ? " long" : "") + (action ? " has-act" : ""), role: "status" }, h("span", { text: msg }),
+    action ? h("button", { type: "button", class: "toast-act", text: action.label, onclick: () => { t.remove(); action.fn(); } }) : null);
   document.body.append(t);
-  const d = long ? 4500 : 1800;
+  const d = action ? 6000 : long ? 4500 : 1800;
   setTimeout(() => t.classList.add("out"), d);
   setTimeout(() => t.remove(), d + 500);
 }
@@ -2976,8 +3549,8 @@ async function importData(ev) {
     const obj = JSON.parse(await f.text());
     if (!obj || obj.app !== "monAppli" || typeof obj.data !== "object") throw new Error("format");
     const incoming = clean(obj.data);
-    if (!confirm(`Remplacer les données de cet appareil par cette sauvegarde (${incoming.sections.length} activités, ${incoming.ops.length} opérations, ${incoming.goals.length} objectifs) ?`)) return;
-    data = incoming;
+    if (!(await ask({ title: "Restaurer cette sauvegarde ?", text: `Les données de cet appareil seront remplacées (${incoming.sections.length} activités, ${incoming.ops.length} opérations, ${incoming.goals.length} objectifs).`, ok: "Restaurer", danger: false, icon: "info" }))) return;
+    data = incoming; loadBroken = false;
     save(); go("#/", "fade");
   } catch (e) {
     alert("Ce fichier n'est pas une sauvegarde de l'appli.");
@@ -2994,8 +3567,9 @@ function render(dir) {
   // Les boutons flottants vivent hors de la page animée : ils restent fixés en bas de l'écran.
   app.replaceChildren(...kids.filter((el) => !isFloat(el)));
   floatBox().replaceChildren(...kids.filter(isFloat));
-  if (!saveOk) app.prepend(h("div", { class: "banner", role: "alert", text: "Attention : l'appli n'arrive pas à enregistrer sur cet appareil. Va dans Menu, puis Réglages et sauvegarde." }));
+  if (!saveOk || loadBroken) app.prepend(h("div", { class: "banner", role: "alert", text: loadBroken ? "Tes données n'ont pas pu être lues. Rien n'a été écrasé : va dans Réglages et sauvegarde pour restaurer une copie." : "Attention : l'appli n'arrive pas à enregistrer sur cet appareil. Va dans Menu, puis Réglages et sauvegarde." }));
   app.classList.toggle("is-analyse", r.page === "analyse");
+  schedulePeeks();
   if (dir && !REDUCED) {
     app.classList.remove("in-left", "in-right", "in-fade", "in-from-left", "in-from-right");
     void app.offsetWidth; // relance l'animation
