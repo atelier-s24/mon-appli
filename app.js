@@ -5,7 +5,7 @@
 // - le texte saisi n'est jamais injecté en HTML (on crée les éléments un par un, jamais innerHTML) ;
 // - tout ce qui est chargé (stockage ou import) est revérifié champ par champ.
 
-const VERSION = "5.6";
+const VERSION = "5.7";
 const KEY = "monAppli.data";
 // Chiffrement (5.5) : données chiffrées dans ENC_KEY, réglages du coffre dans ENC_CFG.
 const ENC_KEY = "monAppli.enc", ENC_CFG = "monAppli.encfg";
@@ -156,7 +156,7 @@ function clean(obj) {
       d.sections.push({ id: x.id, name, color: isColor(x.color) ? x.color : COLORS[0], notes: str(x.notes, 20000), pinned: x.pinned === true,
         kind: Object.keys(KINDS).includes(x.kind) ? x.kind : "service", rate: rates[rates.length - 1].rate, rates, reinvest: clampNum(x.reinvest, 0, 100, 0, 1),
         premium: Object.keys(PREMIUM).includes(x.premium) ? x.premium : "", archived: x.archived === true, vl: [0, 1, 1.7, 2.2].includes(Number(x.vl)) ? Number(x.vl) : 0,
-        reinvestOn: typeof x.reinvestOn === "boolean" ? x.reinvestOn : x.kind === "revente" });
+        reinvestOn: typeof x.reinvestOn === "boolean" ? x.reinvestOn : x.kind === "revente", pauses: cleanPauses(x.pauses) });
       // Dépenses du quotidien : couleur discrète choisie par l'appli.
       const last = d.sections[d.sections.length - 1];
       if (last.kind === "perso" && last.name === "Dépenses du quotidien" && last.color === COLORS[3]) last.color = COLORS[7];
@@ -266,6 +266,7 @@ function clean(obj) {
   d.settings = { savePct: clampNum(st.savePct, 0, 100, 20, 1), urssafFreq: st.urssafFreq === "quarter" ? "quarter" : "month",
     reinvestRevente: clampNum(st.reinvestRevente, 0, 100, 30, 1), reinvestService: clampNum(st.reinvestService, 0, 100, 10, 1) };
   if (ACCENTS[st.accent]) d.settings.accent = st.accent;
+  if (st.links && typeof st.links === "object") d.settings.links = { claude: cleanLink(st.links.claude, "claude"), gemini: cleanLink(st.links.gemini, "gemini") };
   const db = okCents(st.dailyBudget); if (db) d.settings.dailyBudget = db;
   if (st.catBudgets && typeof st.catBudgets === "object") {
     const cb = {};
@@ -600,8 +601,9 @@ function calendarBlock(ops, pend, secId) {
     if (x) { monthNet += net; if (net > 0) pos++; else if (net < 0) neg++; }
     const iso = prefix + "-" + pad(d);
     const exp = expByDay.get(d) || [], rec = recByDay.get(d) || [];
-    const cls = "cal-day" + (x ? (net > 0 ? " pos" : net < 0 ? " neg" : " flat") : "") + (iso === today ? " today" : "");
-    const cell = h("button", { type: "button", class: cls, "aria-pressed": "false", "aria-label": `${d} ${MONTHS_LONG[M]} : ${x ? signed(net) : "aucune opération"}${exp.length ? ", versement attendu" : ""}${rec.length ? ", opération récurrente prévue" : ""}` },
+    const isRest = restDay(iso, secId ? [sectionById(secId)].filter(Boolean) : null);
+    const cls = "cal-day" + (x ? (net > 0 ? " pos" : net < 0 ? " neg" : " flat") : "") + (iso === today ? " today" : "") + (isRest ? " rest" : "");
+    const cell = h("button", { type: "button", class: cls, "aria-pressed": "false", "aria-label": `${d} ${MONTHS_LONG[M]} : ${x ? signed(net) : "aucune opération"}${isRest ? ", en pause" : ""}${exp.length ? ", versement attendu" : ""}${rec.length ? ", opération récurrente prévue" : ""}` },
       h("span", { class: "cal-n", text: String(d) }), x ? h("span", { class: "cal-v num", text: compact(net) }) : null,
       exp.length ? h("span", { class: "cal-exp", "aria-hidden": "true" }) : null,
       rec.length ? h("span", { class: "cal-recs", "aria-hidden": "true" },
@@ -689,7 +691,8 @@ function archBtn() {
 function firstActivityCard() {
   return h("div", { class: "empty" },
     h("p", { text: "Commence par créer tes activités : Uber, Vinted, achat-revente, dépenses perso… Chacune aura son propre dashboard." }),
-    h("button", { class: "btn primary", type: "button", text: "Créer ma première activité", onclick: () => sectionSheet() }));
+    h("button", { class: "btn primary", type: "button", text: "Créer ma première activité", onclick: () => sectionSheet() }),
+    h("label", { class: "btn" }, "Restaurer une sauvegarde", h("input", { type: "file", accept: "application/json,.json", hidden: true, onchange: importData })));
 }
 
 // Glisser vers la gauche : tableau de bord → activités épinglées (ou toutes s'il n'y en a pas).
@@ -724,7 +727,7 @@ function dashView() {
   if (data.sections.length === 0) { view.push(firstActivityCard(), h("div", { class: "fab-zone" }, h("button", { class: "voice-ball", type: "button", "aria-label": "Parler à l'appli", onclick: openVoice }, micIcon(26)))); return view; }
   // Le principal d'abord : le résultat, la courbe, puis le détail par activité et la répartition.
   const [hero, tl] = heroBlock(data.ops);
-  view.push(periodControl(), hero, lineChart(data.ops, liveSecs()), tl, activitiesTable(data.ops), repartitionBlock(data.ops));
+  view.push(pauseBanner(liveSecs()), periodControl(), hero, lineChart(data.ops, liveSecs()), tl, activitiesTable(data.ops), repartitionBlock(data.ops));
   view.push(adviceTeaser(), upcomingCard(7), forecastBlock(), todoCard());
   view.push(fab(null));
   return view;
@@ -741,14 +744,14 @@ function activitiesView() {
       activityButton(sec, "row", [
         secDot(sec),
         h("span", { class: "main" }, h("span", { class: "name" }, sec.name, sec.pinned && !small ? pinIcon() : null),
-          h("span", { class: "sub num", text: small ? "Dépenses, pas une activité qui rapporte" : KINDS[sec.kind].label + (sec.rate ? `, URSSAF ${pctText(sec.rate + (sec.vl || 0))}` : "") + (reinvestOnOf(sec) ? ", réinvestit" : "") })),
+          small ? null : h("span", { class: "sub num", text: pauseState(sec) ? pauseState(sec).text : (sec.kind === "revente" ? "Revente" : "Service") + (sec.rate ? `, ${pctText(sec.rate + (sec.vl || 0))}` : "") })),
         h("span", { class: "amt num " + (small ? (net < 0 ? "muted" : "") : tone(net)), text: small ? (net ? "−" + money(-net) : money(0)) : arrowOf(net) + signed(net) }),
         h("span", { class: "chev", "aria-hidden": "true", text: "›" })]));
   };
   const pro = liveSecs().filter((x) => x.kind !== "perso"), perso = liveSecs().filter((x) => x.kind === "perso");
   if (pro.length) { const list = h("div", { class: "group reo" }, pro.map((sec) => rowOf(sec, false))); reorderable(list); view.push(list); }
   if (perso.length) view.push(h("h2", { class: "sec sec-muted", text: "Mes dépenses" }), h("div", { class: "group perso-group" }, perso.map((sec) => rowOf(sec, true))));
-  view.push(tip("info", "Astuces", "Les activités épinglées passent en premier. Tire les trois barres pour changer l'ordre. Appui long sur une activité pour ses options : épingler, ajouter une opération, modifier, archiver, supprimer. Tes dépenses perso et du quotidien restent en bas : elles ne rapportent rien, elles se surveillent."));
+  view.push(tip("info", "Astuces", "Tire les trois barres pour changer l'ordre. Appui long sur une activité : épingler, mettre en pause, modifier, archiver."));
   view.push(h("button", { class: "add-act", type: "button", text: "Ajouter une activité", onclick: () => sectionSheet() }));
   view.push(archBtn());
   view.push(fab(null));
@@ -824,7 +827,7 @@ function goalsView() {
   const out = h("strong", { class: "num", text: data.settings.savePct + " %" });
   range.addEventListener("input", () => { out.textContent = range.value + " %"; });
   range.addEventListener("change", () => { data.settings.savePct = clampNum(range.value, 0, 100, 20, 1); save(); toast("Part d'épargne : " + data.settings.savePct + " %"); });
-  const view = [...pageHeader("Objectifs"), h("p", { class: "lead", text: "Un montant, une date : l'appli calcule la part de chaque bénéfice à mettre de côté." }),
+  const view = [...pageHeader("Objectifs"), tip("info", "Comment ça marche", "Un montant, une date : l'appli calcule la part de chaque bénéfice à mettre de côté."),
     goalPlanCard()];
   if (!data.goals.length) {
     view.push(h("div", { class: "empty" },
@@ -916,7 +919,7 @@ function summaryText() {
 }
 function analysisView() {
   const view = [...pageHeader("Analyse", null, null, "top-analyse"),
-    h("p", { class: "lead", text: "Ton bilan, calculé à partir de tes chiffres, directement sur ton téléphone." })];
+  ];
   if (!data.ops.length) {
     view.push(h("div", { class: "empty" }, h("p", { text: "Ajoute quelques opérations : l'analyse apparaîtra ici." })));
   } else {
@@ -941,7 +944,7 @@ function analysisView() {
           h("div", null, h("span", { text: "Essentiel (50 %)" }), h("strong", { text: money(Math.round(base * 0.5)) })),
           h("div", null, h("span", { text: "Envies (30 %)" }), h("strong", { text: money(Math.round(base * 0.3)) })),
           h("div", { class: "an-total" }, h("span", { text: "Épargne (20 %)" }), h("strong", { class: "gain", text: money(Math.round(base * 0.2)) }))),
-      h("p", { class: "muted small", text: "Repère courant (règle 50/30/20) appliqué à ton bénéfice moyen, réserve URSSAF déjà retirée. Ce n'est pas un conseil financier personnalisé." }),
+      tip("info", "D'où vient ce repère", "Règle 50/30/20 appliquée à ton bénéfice moyen, réserve URSSAF déjà retirée. Ce n'est pas un conseil financier personnalisé."),
       goalsMonthly > 0 ? h("p", { class: goalsMonthly <= base * 0.2 ? "gain" : "loss",
         text: `${goalsMonthly <= base * 0.2 ? "▲" : "▼"} Tes objectifs demandent ${money(goalsMonthly)} par mois : ${goalsMonthly <= base * 0.2 ? "c'est dans ta capacité d'épargne." : "c'est plus que ta capacité d'épargne estimée."}` }) : null));
     view.push(...analysisExtra());
@@ -1080,13 +1083,19 @@ function advice() {
   // Rythme du mois en cours
   if (hasHist && dNow >= 10 && a.net) {
     const dim = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
-    const proj = Math.round((pocketOf(between(data.ops, mNow.from, today)) * dim) / dNow), avgLeft = a.net - a.urs;
+    // Les jours de pause ne comptent pas : on extrapole sur les jours où tu peux vraiment travailler.
+    const mEnd = isoOf(new Date(now.getFullYear(), now.getMonth() + 1, 0));
+    const doneDays = Math.max(1, dNow - restDaysIn(mNow.from, today)), allDays = Math.max(doneDays, dim - restDaysIn(mNow.from, mEnd));
+    const proj = Math.round((pocketOf(between(data.ops, mNow.from, today)) * allDays) / doneDays), avgLeft = a.net - a.urs;
     if (avgLeft > 0 && proj < avgLeft * 0.7) add("attention", "Ce mois-ci, tu es en dessous de ton rythme", `À ce rythme, tu finiras le mois vers ${signed(proj)}, contre ${signed(avgLeft)} en moyenne.`);
     else if (avgLeft > 0 && proj > avgLeft * 1.2) add("bon", "Mois au-dessus de la moyenne", `À ce rythme, tu finiras le mois vers ${signed(proj)}, contre ${signed(avgLeft)} en moyenne. Profites-en pour épargner plus.`);
   }
   // Pas de revenu depuis longtemps
   const lastRev = data.ops.filter((o) => o.type === "rev" && earnSecs.some((x) => x.id === o.sectionId)).reduce((m, o) => (o.date > m ? o.date : m), "");
-  if (lastRev) { const gap = daysSince(lastRev); if (gap >= 7) add("attention", `Aucun revenu depuis ${gap} jours`, "Si c'est voulu (repos, vacances), note-le dans tes notes : le conseiller IA en tiendra compte."); }
+  if (lastRev && !restDay(today, earnSecs)) {
+    const gap = daysSince(lastRev) - restDaysIn(addDaysISO(lastRev, 1), today, earnSecs);
+    if (gap >= 7) add("attention", `Aucun revenu depuis ${gap} jours de travail`, "Si c'est voulu (vacances, voiture indisponible), mets l'activité en pause : ces jours ne compteront plus.", earnSecs.length === 1 ? { label: "Mettre en pause", fn: () => pauseSheet(earnSecs[0]) } : null);
+  }
   // Meilleurs jours de la semaine
   const top = svc[0] || stats.find((s) => s.sec.kind === "service");
   if (top) {
@@ -1152,13 +1161,13 @@ function healthCard(compact) {
 }
 // Page Conseils : d'abord l'appli qui te conseille, ensuite l'IA pour aller plus loin.
 function conseilsView() {
-  const view = [...pageHeader("Conseils", null, null, "top-analyse"), healthCard(false)];
+  const view = [...pageHeader("Conseils", null, null, "top-analyse"), advisorHub(), healthCard(false)];
   const list = advice();
   const counts = { alerte: 0, attention: 0, idee: 0, bon: 0 };
   for (const x of list) counts[x.level]++;
-  view.push(h("p", { class: "lead", text: `${list.length} conseil${list.length > 1 ? "s" : ""} calculé${list.length > 1 ? "s" : ""} à partir de tes chiffres : ${counts.alerte} alerte${counts.alerte > 1 ? "s" : ""}, ${counts.attention} à surveiller, ${counts.idee} idée${counts.idee > 1 ? "s" : ""}, ${counts.bon} point${counts.bon > 1 ? "s" : ""} fort${counts.bon > 1 ? "s" : ""}.` }));
+  const cnt = [[counts.alerte, "alerte", "alertes"], [counts.attention, "à surveiller", "à surveiller"], [counts.idee, "idée", "idées"], [counts.bon, "point fort", "points forts"]].filter((x) => x[0]).map((x) => `${x[0]} ${x[0] > 1 ? x[2] : x[1]}`);
+  if (cnt.length) view.push(h("p", { class: "adv-count", text: cnt.join(", ") }));
   view.push(h("div", { class: "adv-list" }, list.map(adviceCard)));
-  view.push(aiCard());
   view.push(tip("info", "D'où viennent ces conseils", "Règles reconnues en gestion et en finance personnelle (épargne de précaution de 3 à 6 mois, au moins 20 % d'épargne, charges fixes sous 50 % des revenus, diversifier ses revenus), seuils officiels 2026 de la micro-entreprise et de la TVA, et tes propres chiffres. Ce n'est pas un conseil financier personnalisé : pour un cas précis, demande à un comptable."));
   return view;
 }
@@ -1435,6 +1444,10 @@ function parseClaude(text) {
       if (!body2) { fail("note vide"); continue; }
       const gen = /^(generale?s?|aucune|)$/.test(norm(f[1] || ""));
       items.push({ kind: "note", body: body2, sec: gen ? null : secByName(f[1]), secName: gen ? "" : f[1] || "", general: gen, text: `Note : ${body2.split("\n")[0].slice(0, 80)}` });
+    } else if (k === "pause") {
+      const from = looseDate(f[2]), to = looseDate(f[3] || f[2]);
+      if (!from || !to || to < from) { fail("dates de pause illisibles"); continue; }
+      items.push({ kind: "pause", from, to, sec: secByName(f[1]), secName: f[1] || "", text: `Pause : ${f[1] || "activité"} ${pauseLabel({ from, to })}` });
     } else fail("type de ligne inconnu");
   }
   return { items, errors };
@@ -1494,7 +1507,8 @@ function chartExplorer(scopeOps, parts, title) {
     const B = exBuckets(exState.range, scopeOps);
     const vis = secs.filter((x) => !exState.hidden.has(x.id));
     const visIds = new Set(vis.map((x) => x.id));
-    const useOps = secs.length > 1 ? scopeOps.filter((o) => visIds.has(o.sectionId)) : scopeOps;
+    const inRange = B.length ? between(scopeOps, B[0].from, B[B.length - 1].to) : scopeOps;
+    const useOps = secs.length > 1 ? inRange.filter((o) => visIds.has(o.sectionId)) : inRange;
     const per = B.map((b) => { const o = between(useOps, b.from, b.to); return { ops: o, v: pocketOf(o), t: totals(o) }; });
     const lines = secs.length > 1 ? vis.map((sec) => ({ sec, vals: B.map((b, i) => pocketOf(per[i].ops.filter((o) => o.sectionId === sec.id))) })) : [];
     const acc = (arr) => { let r = 0; return arr.map((v) => (r += v)); };
@@ -1527,6 +1541,7 @@ function chartExplorer(scopeOps, parts, title) {
     const Y = (v) => pt + ((hi - v) * (H - pt - pb)) / (hi - lo);
     const y0 = Y(0), id = "ex" + uid().slice(0, 6);
     const pts = tot.map((v, i) => [X(i), Y(v)]), d = monoPath(pts);
+    const restB = B.map((b) => restRange(b.from, b.to, secs.length ? secs : null));
     const area = d + ` L${X(n - 1).toFixed(1)},${y0.toFixed(1)} L${X(0).toFixed(1)},${y0.toFixed(1)} Z`;
     const svg = s("svg", { class: "ex-svg" + (animate && !REDUCED ? " anim" : ""), viewBox: `0 0 ${W} ${H}`, width: String(W), height: String(H), role: "img", "aria-label": `Courbe du net, ${headLab}` },
       s("defs", null,
@@ -1538,6 +1553,8 @@ function chartExplorer(scopeOps, parts, title) {
       const v = hi - (hi - lo) * f, yy = Y(v);
       svg.append(s("line", { x1: pl, x2: W - pr, y1: yy, y2: yy, class: "ex-grid" }), s("text", { x: W - pr + 6, y: yy + 4, class: "ex-yl" }, compact(Math.round(v))));
     }
+    const bw = n > 1 ? (W - pl - pr) / (n - 1) : W - pl - pr;
+    restB.forEach((on, i) => { if (on) svg.append(s("rect", { class: "rest-band", x: Math.max(pl, X(i) - bw / 2), y: pt - 4, width: bw, height: H - pb - pt + 4, rx: 3 })); });
     svg.append(s("line", { x1: pl, x2: W - pr, y1: y0, y2: y0, class: "ex-zero" }), s("text", { x: W - pr + 6, y: y0 + 4, class: "ex-yl" }, "0"));
     svg.append(s("path", { d: area, fill: `url(#${id}g)`, "clip-path": `url(#${id}a)`, class: "ex-area" }), s("path", { d: area, fill: `url(#${id}r)`, "clip-path": `url(#${id}b)`, class: "ex-area" }));
     svg.append(s("path", { d, class: "ex-tot gain-s", "clip-path": `url(#${id}a)`, pathLength: "1" }), s("path", { d, class: "ex-tot loss-s", "clip-path": `url(#${id}b)`, pathLength: "1" }));
@@ -1569,15 +1586,16 @@ function chartExplorer(scopeOps, parts, title) {
       return b;
     })) : null;
     // ----- chiffres clés -----
-    const vals = per.map((p) => p.v), nz = vals.filter((v, i) => per[i].ops.length);
-    const best = vals.reduce((bi, v, i) => (v > vals[bi] ? i : bi), 0), worst = vals.reduce((bi, v, i) => (v < vals[bi] ? i : bi), 0);
+    const vals = per.map((p) => p.v), act = vals.map((v, i) => i).filter((i) => !restB[i]), nA = act.length || 1, nz = act.filter((i) => per[i].ops.length);
+    const best = act.reduce((bi, i) => (bi < 0 || vals[i] > vals[bi] ? i : bi), -1), worst = act.reduce((bi, i) => (bi < 0 || vals[i] < vals[bi] ? i : bi), -1);
+    const nRest = n - act.length;
     const half = Math.floor(n / 2), first = vals.slice(0, half).reduce((a, v) => a + v, 0), second = vals.slice(n - half).reduce((a, v) => a + v, 0);
     const trend = first ? Math.round(((second - first) / Math.abs(first)) * 100) : null;
     const unit = B[0].unit, unitP = unit === "mois" ? "mois" : unit + "s";
     const stat = (lab, v, cls, sub) => h("div", { class: "ex-stat" }, h("span", { class: "ex-sl", text: lab }), h("strong", { class: "num " + (cls || ""), text: v }), sub ? h("span", { class: "ex-ss", text: sub }) : null);
     const stats = h("div", { class: "ex-stats" },
-      stat("Moyenne par " + unit, signed(Math.round(sum / n)), tone(sum)),
-      stat(`${capFirst(unitP)} positifs`, `${vals.filter((v) => v > 0).length} sur ${n}`, ""),
+      stat("Moyenne par " + unit, signed(Math.round(sum / nA)), tone(sum), nRest ? `hors ${nRest} en pause` : ""),
+      stat(`${capFirst(unitP)} positifs`, `${act.filter((i) => vals[i] > 0).length} sur ${act.length}`, "", nRest ? `${nRest} en pause` : ""),
       stat("Meilleur " + unit, nz.length ? signed(vals[best]) : "—", nz.length ? tone(vals[best]) : "", nz.length ? B[best].long : ""),
       stat("Pire " + unit, nz.length ? signed(vals[worst]) : "—", nz.length ? tone(vals[worst]) : "", nz.length ? B[worst].long : ""),
       stat("Tendance", trend === null ? "—" : (trend > 0 ? "▲ +" : trend < 0 ? "▼ " : "") + trend + " %", trend === null ? "" : tone(trend), "2e moitié vs 1re"),
@@ -1633,8 +1651,8 @@ function claudeRows(p, status, onAdded) {
   const rows = p.items.map((it) => {
     const cb = h("input", { type: "checkbox", checked: true, "aria-label": "Garder cette ligne" });
     let sel = null;
-    if (it.kind === "op" || it.kind === "pend" || it.kind === "rec" || (it.kind === "note" && !it.general)) {
-      sel = h("select", { class: "vp-sel", "aria-label": "Activité" }, liveSecs().map((x) => h("option", { value: x.id, text: x.name })));
+    if (it.kind === "op" || it.kind === "pend" || it.kind === "rec" || it.kind === "pause" || (it.kind === "note" && !it.general)) {
+      sel = h("select", { class: "vp-sel", "aria-label": "Activité" }, (it.kind === "pause" ? liveSecs().filter(pausable) : liveSecs()).map((x) => h("option", { value: x.id, text: x.name })));
       if (it.sec) sel.value = it.sec.id;
       else { sel.prepend(h("option", { value: "", text: `Choisis l'activité${it.secName ? " (« " + it.secName + " » inconnue)" : ""}` })); sel.value = ""; }
     }
@@ -1659,24 +1677,32 @@ function claudeRows(p, status, onAdded) {
       } else if (it.kind === "rec") added.push(["recurring", { id: uid(), sectionId: sid, ...it.r, need: false, paused: false }]);
       else if (it.kind === "event") added.push(["events", { id: uid(), ...it.e }]);
       else if (it.kind === "note") { const now = new Date().toISOString(); added.push(["notesList", { id: uid(), sectionId: it.general ? "" : sid, body: it.body, created: now, updated: now, pinned: false }]); }
+      else if (it.kind === "pause") added.push(["__pause", { sid, from: it.from, to: it.to }]);
     }
     if (bad) { status.textContent = "Choisis l'activité des lignes en rouge."; return; }
     if (!added.length) { status.textContent = "Coche au moins une ligne."; return; }
-    for (const [k, x] of added) data[k].push(x);
+    for (const [k, x] of added) {
+      if (k !== "__pause") { data[k].push(x); continue; }
+      const sec = sectionById(x.sid); x.prev = JSON.stringify(sec.pauses || []);
+      sec.pauses = cleanPauses((sec.pauses || []).concat([{ from: x.from, to: x.to }]));
+    }
     const beforeOps = new Set(data.ops.map((o) => o.id)), beforePend = new Set(data.pending.map((o) => o.id));
     applyRecurring();
     for (const o of data.ops) if (!beforeOps.has(o.id)) added.push(["ops", o]);
     for (const o of data.pending) if (!beforePend.has(o.id)) added.push(["pending", o]);
-    if (!save()) { for (const [k, x] of added) data[k] = data[k].filter((y) => y !== x); status.textContent = "Impossible d'enregistrer : stockage plein ou bloqué."; return; }
+    if (!save()) { undoAddedRaw(added); status.textContent = "Impossible d'enregistrer : stockage plein ou bloqué."; return; }
     onAdded(added, wrap);
   } });
   wrap.append(h("div", { class: "btns" }, btn));
   return wrap;
 }
-function undoAdded(added) {
-  for (const [k, x] of added) data[k] = data[k].filter((y) => y !== x);
-  save(); render("fade"); toast("Annulé");
+function undoAddedRaw(added) {
+  for (const [k, x] of added) {
+    if (k === "__pause") { const sec = sectionById(x.sid); if (sec && x.prev) sec.pauses = JSON.parse(x.prev); }
+    else data[k] = data[k].filter((y) => y !== x);
+  }
 }
+function undoAdded(added) { undoAddedRaw(added); save(); render("fade"); toast("Annulé"); }
 function claudeSheet(txt) {
   const box = h("textarea", { class: "voice-text", rows: "4", maxlength: "20000", placeholder: "Colle ici la réponse de Claude (elle contient #MESCOMPTES).", "aria-label": "Réponse de Claude" });
   const status = h("p", { class: "voice-status", "aria-live": "polite" });
@@ -1713,30 +1739,40 @@ const AI_MODELS = [["claude-haiku-5-5", "Rapide et très économique (Haiku 5.5)
 let aiMem = null, aiChat = [];
 function aiCfg() {
   if (aiMem) return aiMem;
-  try {
-    const o = JSON.parse(localStorage.getItem(AI_KEY) || "null");
-    if (o && typeof o.key === "string" && o.key) { aiMem = aiNorm(o); return aiMem; }
-  } catch (e) {}
+  try { const n = aiNorm(JSON.parse(localStorage.getItem(AI_KEY) || "null")); if (n) { aiMem = n; return n; } } catch (e) {}
   return null;
 }
+// 5.7 : jusqu'à deux comptes (Gemini gratuit et Claude), un principal, l'autre en relais.
+// notes = partager les notes avec Gemini (Claude les reçoit toujours).
 function aiNorm(o) {
-  const provider = o.provider === "gemini" ? "gemini" : "claude";
+  if (!o || typeof o !== "object") return null;
   const okModel = (m) => typeof m === "string" && /^[a-z0-9.\-]{3,60}$/.test(m);
-  return { provider, key: String(o.key).slice(0, 200),
-    model: provider === "claude" ? (AI_MODELS.some((m) => m[0] === o.model) ? o.model : AI_MODELS[0][0]) : (okModel(o.model) ? o.model : GEMINI_PREF[0]),
-    fallbacks: Array.isArray(o.fallbacks) ? o.fallbacks.filter(okModel).slice(0, 4) : [],
-    notes: typeof o.notes === "boolean" ? o.notes : provider === "claude" };
+  const acc = {};
+  const one = (p, x) => {
+    if (!x || typeof x.key !== "string" || !x.key) return;
+    acc[p] = p === "claude" ? { key: x.key.slice(0, 200), model: AI_MODELS.some((m) => m[0] === x.model) ? x.model : AI_MODELS[0][0] }
+      : { key: x.key.slice(0, 200), model: okModel(x.model) ? x.model : GEMINI_PREF[0], fallbacks: Array.isArray(x.fallbacks) ? x.fallbacks.filter(okModel).slice(0, 4) : [] };
+  };
+  if (o.accounts && typeof o.accounts === "object") { one("claude", o.accounts.claude); one("gemini", o.accounts.gemini); }
+  else one(o.provider === "gemini" ? "gemini" : "claude", o);
+  const ps = Object.keys(acc);
+  if (!ps.length) return null;
+  const primary = acc[o.primary] ? o.primary : acc[o.provider] ? o.provider : ps[0];
+  const notes = o.accounts ? o.notes === true : o.provider === "gemini" && o.notes === true;
+  return { v: 2, accounts: acc, primary, notes, provider: primary, ...acc[primary] };
 }
 async function setAiCfg(c) {
-  aiMem = c;
+  aiMem = c ? aiNorm(c) : null;
   try {
-    if (!c) { localStorage.removeItem(AI_KEY); return true; }
-    localStorage.setItem(AI_KEY, JSON.stringify(encOn() && dek ? await encJSON(c) : c));
+    if (!aiMem) { localStorage.removeItem(AI_KEY); return true; }
+    const store = { v: 2, accounts: aiMem.accounts, primary: aiMem.primary, notes: aiMem.notes };
+    localStorage.setItem(AI_KEY, JSON.stringify(encOn() && dek ? await encJSON(store) : store));
     return true;
   } catch (e) { return false; }
 }
 async function aiUnlock() {
   try { const o = JSON.parse(localStorage.getItem(AI_KEY) || "null"); if (o && o.iv && o.ct && dek) aiMem = aiNorm(await decJSON(o)); } catch (e) { aiMem = null; }
+  await chatLoad();
 }
 const AI_RULES = `Tu es l'assistant intégré à l'appli « Mes comptes » de l'utilisateur. Il est micro-entrepreneur en France (livraison Uber, revente sur Vinted, achat-revente) et débutant en gestion. Tu le tutoies, tu réponds en français, court, clair et concret, sans jargon.
 
@@ -1751,10 +1787,11 @@ quotidien ; 12,50 ; Resto ; Kebab ; aujourd'hui
 recurrent ; depense ; 12,99 ; Perso ; Netflix ; 15/12/2026 ; mois
 rdv ; 10/12/2026 ; 09:30 ; Comptable ; Paris
 note ; Uber ; Penser à faire le plein le dimanche
+pause ; Uber ; 20/12/2026 ; 27/12/2026
 #FIN
-Règles : une ligne par élément, point-virgule comme séparateur, montants avec virgule, dates « aujourd'hui », « hier », « demain » ou JJ/MM/AAAA. « obligatoire » seulement pour un besoin vital (loyer, carburant, assurance). Catégories du quotidien : Resto, Courses, Sorties, Transport, Shopping, Santé, Autre. Fréquences du récurrent : semaine, mois, an, ou un nombre de jours comme 28j. Utilise les noms d'activités existants. N'invente jamais un montant, une date ou une activité : s'il manque une information indispensable, pose une seule question et n'écris pas de bloc. L'appli montre les lignes et il valide d'un geste.
+Règles : une ligne par élément, point-virgule comme séparateur, montants avec virgule, dates « aujourd'hui », « hier », « demain » ou JJ/MM/AAAA. « obligatoire » seulement pour un besoin vital (loyer, carburant, assurance). Catégories du quotidien : Courses, Resto, Essence, Transport, Sorties, Loisirs, Shopping, Pour moi, Cadeaux, Abonnements, Maison, Santé, Autre. « pause » met une activité en pause du … au … (vacances, voiture indisponible) : ces jours ne comptent pas comme des jours sans travail. Fréquences du récurrent : semaine, mois, an, ou un nombre de jours comme 28j. Utilise les noms d'activités existants. N'invente jamais un montant, une date ou une activité : s'il manque une information indispensable, pose une seule question et n'écris pas de bloc. L'appli montre les lignes et il valide d'un geste.
 2) Le conseiller comme le ferait un expert-comptable et un conseiller en gestion, à partir de ses vrais chiffres ci-dessous. Le net = revenus − dépenses − investi − URSSAF. Distingue ce qui est calculé de ce que tu supposes. Termine par une action concrète. Pour une décision fiscale ou juridique importante, rappelle que tu n'es pas expert-comptable et qu'il faut confirmer avec un professionnel. Pas de conseil d'investissement sur des produits financiers précis.
-Ne recopie jamais les données brutes ou les identifiants techniques.`;
+Les activités ont parfois des pauses (champ pauses) : ne compte jamais ces jours comme des jours perdus. Ne recopie jamais les données brutes ou les identifiants techniques.`;
 function aiContext(withNotes) {
   let payload = advisorPayload();
   if (withNotes === false) { const o = JSON.parse(payload); o.data.notes = ""; for (const x of o.data.sections) x.notes = ""; o.note = "Notes non partagées."; payload = JSON.stringify(o); }
@@ -1819,25 +1856,29 @@ function sendIcon() {
 const AI_STARTERS = ["Fais-moi le bilan de ce mois", "Où est-ce que je perds de l'argent ?", "Quelle activité rapporte le plus par heure ?", "Combien je peux mettre de côté ?"];
 function assistantSheet(preset, listenNow) {
   if (!aiCfg()) { aiSetupSheet(); return; }
-  const ctx = aiContext(aiCfg().notes !== false);
+  const ctxCache = {};
+  const ctxOf = (p) => ctxCache[p] || (ctxCache[p] = aiContext(p === "claude" ? true : aiCfg().notes === true));
   const list = h("div", { class: "ai-list", "aria-live": "polite" });
   const input = h("textarea", { class: "ai-in", rows: "1", maxlength: "2000", placeholder: "Dis ce que tu as fait, ou pose une question", "aria-label": "Ton message" });
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   const mic = h("button", { type: "button", class: "ai-mic", "aria-label": "Dicter", hidden: !SR }, micIcon(22));
   const send = h("button", { type: "button", class: "ai-send", "aria-label": "Envoyer" }, sendIcon());
   let busy = false, rec = null, err = "";
+  const lastBy = [...aiChat].reverse().find((m) => m.role === "assistant" && m.by);
+  const badge = h("span", { class: "ai-model", text: PROV_NAME[lastBy ? lastBy.by : aiCfg().primary] });
   const grow = () => { input.style.height = "auto"; input.style.height = Math.min(140, input.scrollHeight) + "px"; };
   input.addEventListener("input", grow);
   const bubble = (m) => {
     if (m.role === "user") return h("div", { class: "ai-msg me" }, h("p", { text: m.content }));
-    const el = h("div", { class: "ai-msg bot" }, aiTextEls(m.content));
+    const el = h("div", { class: "ai-msg bot" }, m.relayed ? h("p", { class: "ai-by", text: PROV_NAME[m.by] + " prend le relais" }) : null, aiTextEls(m.content));
     const p = parseClaude(m.content);
     if (p && (p.items.length || p.errors.length)) {
       const status = h("p", { class: "small ai-status", "aria-live": "polite" });
       if (m.added) el.append(h("div", { class: "ai-done" }, h("span", { text: `▲ ${m.added.length} élément${m.added.length > 1 ? "s" : ""} ajouté${m.added.length > 1 ? "s" : ""}` }),
-        h("button", { type: "button", class: "link small", text: "Annuler", onclick: () => { undoAdded(m.added); m.added = null; m.undone = true; paint(); } })));
+        h("button", { type: "button", class: "link small", text: "Annuler", onclick: () => { undoAdded(m.added); m.added = null; m.undone = true; chatSave(); paint(); } })));
       else if (m.undone) el.append(h("p", { class: "small muted", text: "Ajout annulé." }));
-      else el.append(h("div", { class: "ai-card" }, claudeRows(p, status, (added) => { m.added = added; render(null); paint(); }), status));
+      else if (m.done) el.append(h("p", { class: "small muted", text: "Déjà traité." }));
+      else el.append(h("div", { class: "ai-card" }, claudeRows(p, status, (added) => { m.added = added; m.done = true; chatSave(); render(null); paint(); }), status));
     }
     return el;
   };
@@ -1861,8 +1902,11 @@ function assistantSheet(preset, listenNow) {
     try {
       const msgs = aiChat.slice(-20).map((m) => ({ role: m.role, content: m.content }));
       if (msgs[0].role !== "user") msgs.shift();
-      const answer = await aiAsk(msgs, ctx);
-      aiChat.push({ role: "assistant", content: answer || "Je n'ai pas de réponse, reformule ta question." });
+      const r = await aiRelay(msgs, ctxOf);
+      const prevBy = [...aiChat].reverse().find((m) => m.role === "assistant" && m.by);
+      aiChat.push({ role: "assistant", content: r.text || "Je n'ai pas de réponse, reformule ta question.", by: r.by, relayed: r.relayed && (!prevBy || prevBy.by !== r.by) });
+      badge.textContent = PROV_NAME[r.by];
+      chatSave();
     } catch (e) {
       aiChat.pop();
       input.value = text; grow();
@@ -1884,11 +1928,9 @@ function assistantSheet(preset, listenNow) {
     } catch (e) { rec = null; mic.classList.remove("on"); }
   };
   mic.addEventListener("click", listen);
-  const c = aiCfg();
   openSheet(h("div", { class: "ai" },
-    h("div", { class: "ai-top" }, h("h2", { id: "sheet-title", text: "Assistant" }),
-      h("span", { class: "ai-model", text: c.provider === "gemini" ? "Gratuit" : c.model.includes("sonnet") ? "Expert" : "Rapide" }),
-      aiChat.length ? h("button", { type: "button", class: "link small", text: "Nouvelle discussion", onclick: () => { aiChat = []; paint(); } }) : null),
+    h("div", { class: "ai-top" }, h("h2", { id: "sheet-title", text: "Conseiller" }),
+      badge, h("button", { type: "button", class: "link small", text: "Nouvelle", "aria-label": "Nouvelle discussion", onclick: () => { aiChat = []; chatSave(); paint(); } })),
     list,
     h("div", { class: "ai-bar" }, mic, input, send)), "full-sheet ai-sheet");
   paint();
@@ -1897,15 +1939,16 @@ function assistantSheet(preset, listenNow) {
   else setTimeout(() => input.focus(), 80);
 }
 function openVoice() { if (aiCfg()) assistantSheet(null, true); else voiceSheet(); }
-function aiSetupSheet() {
+function aiSetupSheet(want) {
   const provName = "pv-" + uid(), cur = aiCfg();
+  const pre = want === "claude" || want === "gemini" ? want : cur ? cur.primary : "gemini";
   const prov = h("div", { class: "kinds kinds-col", role: "radiogroup", "aria-label": "Assistant" },
     [["gemini", "Gratuit : Google Gemini", "0 €. Clé gratuite sur aistudio.google.com, sans carte bancaire. Limites par minute et par jour."],
      ["claude", "Claude (payant à l'usage)", "Plus précis. Quelques centimes par mois avec le modèle rapide."]].map(([k, l, hint]) => h("label", { class: "kind" },
-      h("input", { type: "radio", name: provName, value: k, checked: (cur ? cur.provider : "gemini") === k }), h("span", { class: "kind-box" }, h("strong", { text: l }), h("span", { text: hint })))));
+      h("input", { type: "radio", name: provName, value: k, checked: pre === k }), h("span", { class: "kind-box" }, h("strong", { text: l }), h("span", { text: hint })))));
   const key = h("input", { type: "password", autocomplete: "off", spellcheck: "false", "aria-label": "Clé API" });
   const model = h("select", { "aria-label": "Modèle" }, AI_MODELS.map(([k, l]) => h("option", { value: k, text: l })));
-  if (cur && cur.provider === "claude") model.value = cur.model;
+  if (cur && cur.accounts.claude) model.value = cur.accounts.claude.model;
   const modelWrap = h("label", { class: "field" }, h("span", { text: "Modèle" }), model);
   const steps = h("ol", { class: "steps" });
   const privacy = h("p", { class: "hint" });
@@ -1921,7 +1964,7 @@ function aiSetupSheet() {
   };
   prov.addEventListener("change", sync);
   const form = formWith(status,
-    h("h2", { id: "sheet-title", text: "Activer l'assistant IA" }),
+    h("h2", { id: "sheet-title", text: cur ? "Ajouter ou changer une clé" : "Activer l'assistant" }),
     h("div", { class: "field" }, h("span", { text: "Quel assistant ?" }), prov),
     steps,
     h("label", { class: "field" }, h("span", { text: "Clé API" }), key),
@@ -1934,12 +1977,16 @@ function aiSetupSheet() {
     status.textContent = "Test en cours…"; status.className = "small";
     let cfg;
     try {
-      if (g) { const models = await geminiModels(k); if (!models.length) throw new Error("Aucun modèle Gemini disponible avec cette clé."); cfg = aiNorm({ provider: "gemini", key: k, model: models[0], fallbacks: models.slice(1, 4), notes: false }); }
-      else cfg = aiNorm({ provider: "claude", key: k, model: model.value, notes: true });
-      await aiAsk([{ role: "user", content: "Réponds juste : OK" }], "Test de connexion.", cfg);
+      let acct;
+      if (g) { const models = await geminiModels(k); if (!models.length) throw new Error("Aucun modèle Gemini disponible avec cette clé."); acct = { key: k, model: models[0], fallbacks: models.slice(1, 4) }; }
+      else acct = { key: k, model: model.value };
+      const p0 = g ? "gemini" : "claude";
+      await aiAsk([{ role: "user", content: "Réponds juste : OK" }], "Test de connexion.", { provider: p0, ...acct });
+      // On garde l'autre compte : il servira de relais.
+      cfg = aiNorm({ accounts: { ...(cur ? cur.accounts : {}), [p0]: acct }, primary: cur ? cur.primary : p0, notes: cur ? cur.notes : false });
     } catch (err) { status.textContent = "▼ " + err.message; status.className = "small loss"; return; }
     if (!(await setAiCfg(cfg))) { status.textContent = "Impossible d'enregistrer la clé sur ce téléphone."; status.className = "small loss"; return; }
-    closeSheet(); render("fade"); toast("Assistant activé. Touche la boule micro pour lui parler.", true);
+    closeSheet(); render("fade"); toast(cur ? "Clé enregistrée" : "Assistant activé. Touche la boule micro pour lui parler.", true);
   });
   openSheet(form);
   sync();
@@ -1948,28 +1995,38 @@ function aiSettingsCard() {
   const c = aiCfg();
   const card = h("section", { class: "card backup" }, h("div", { class: "card-head" }, h("h2", { text: "Assistant IA" })));
   if (!c) {
-    card.append(h("p", { text: "Parle à l'appli comme à un comptable : « j'ai vendu une veste 25 € sur Vinted », « où je perds de l'argent ? ». L'assistant enregistre et te conseille. Version gratuite possible avec Google Gemini." }),
-      h("div", { class: "btns" }, h("button", { class: "btn primary", type: "button", text: "Activer l'assistant", onclick: aiSetupSheet })));
+    card.append(h("p", { text: "Parle à l'appli comme à un comptable. Gratuit avec Google Gemini." }),
+      h("div", { class: "btns" }, h("button", { class: "btn primary", type: "button", text: "Activer l'assistant", onclick: () => aiSetupSheet() })));
     return card;
   }
-  const notes = h("input", { type: "checkbox", checked: c.notes !== false });
-  notes.addEventListener("change", async () => { await setAiCfg({ ...aiCfg(), notes: notes.checked }); toast(notes.checked ? "Tes notes seront partagées avec l'assistant" : "Tes notes restent sur le téléphone"); });
-  card.append(h("p", { text: "▲ Assistant activé : " + (c.provider === "gemini" ? "Google Gemini, gratuit." : "Claude.") + " La boule micro ouvre l'assistant." }));
-  if (c.provider === "claude") {
-    const model = h("select", { "aria-label": "Modèle" }, AI_MODELS.map(([k, l]) => h("option", { value: k, text: l })));
-    model.value = c.model;
-    model.addEventListener("change", async () => { await setAiCfg({ ...aiCfg(), model: model.value }); toast("Modèle changé"); });
-    card.append(h("label", { class: "field" }, h("span", { text: "Modèle" }), model));
+  const row = (p) => {
+    const a = c.accounts[p], main = c.primary === p;
+    if (!a) return h("div", { class: "ai-acc off" }, h("span", { class: "ai-acc-name" }, h("strong", { text: PROV_NAME[p] }), h("span", { class: "muted small", text: p === "gemini" ? "Gratuit" : "Payant à l'usage" })),
+      h("button", { type: "button", class: "link small", text: "Ajouter en relais", onclick: () => aiSetupSheet(p) }));
+    return h("div", { class: "ai-acc" + (main ? " main" : "") },
+      h("span", { class: "ai-acc-name" }, h("strong", { text: PROV_NAME[p] }), h("span", { class: "muted small", text: main ? "Principal" : "Relais" })),
+      !main ? h("button", { type: "button", class: "link small", text: "Principal", onclick: async () => { await setAiCfg({ ...c, primary: p }); render(null); toast(PROV_NAME[p] + " répond en premier"); } }) : null,
+      h("button", { type: "button", class: "link small danger-link", text: "Retirer", onclick: async () => {
+        if (!(await ask({ title: `Retirer la clé ${PROV_NAME[p]} ?`, text: "Elle sera effacée de ce téléphone.", ok: "Retirer" }))) return;
+        const acc = { ...c.accounts }; delete acc[p];
+        await setAiCfg(Object.keys(acc).length ? { accounts: acc, primary: Object.keys(acc)[0], notes: c.notes } : null);
+        if (!aiCfg()) { aiChat = []; chatSave(); }
+        render("fade"); toast("Clé retirée");
+      } }));
+  };
+  card.append(h("div", { class: "ai-accs" }, row("gemini"), row("claude")));
+  if (c.accounts.claude) {
+    const model = h("select", { "aria-label": "Modèle Claude" }, AI_MODELS.map(([k, l]) => h("option", { value: k, text: l })));
+    model.value = c.accounts.claude.model;
+    model.addEventListener("change", async () => { const acc = { ...c.accounts, claude: { ...c.accounts.claude, model: model.value } }; await setAiCfg({ ...c, accounts: acc }); toast("Modèle changé"); });
+    card.append(h("label", { class: "field" }, h("span", { text: "Modèle Claude" }), model));
   }
-  card.append(h("label", { class: "check" }, notes, h("span", { text: "Partager mes notes avec l'assistant" })),
-    h("div", { class: "btns" },
-      h("button", { class: "btn", type: "button", text: "Ouvrir l'assistant", onclick: () => assistantSheet() }),
-      h("button", { class: "btn", type: "button", text: "Changer", onclick: aiSetupSheet }),
-      h("button", { class: "btn danger", type: "button", text: "Retirer la clé", onclick: async () => {
-        if (!(await ask({ title: "Retirer la clé de l'assistant ?", text: "L'assistant sera désactivé sur ce téléphone. Tu peux aussi supprimer la clé sur le site où tu l'as créée.", ok: "Retirer" }))) return;
-        await setAiCfg(null); aiChat = []; render("fade"); toast("Clé retirée");
-      } })),
-    h("p", { class: "hint", text: c.provider === "gemini" ? "Gratuit dans les limites de Google. Avec la version gratuite, Google peut utiliser tes messages pour améliorer ses services." : "Coût : quelques centimes par mois avec le modèle rapide." }));
+  if (c.accounts.gemini) {
+    const notes = h("input", { type: "checkbox", checked: c.notes === true });
+    notes.addEventListener("change", async () => { await setAiCfg({ ...aiCfg(), notes: notes.checked }); toast(notes.checked ? "Tes notes iront aussi à Gemini" : "Tes notes ne vont plus à Gemini"); });
+    card.append(h("label", { class: "check" }, notes, h("span", { text: "Partager mes notes avec Gemini" })));
+  }
+  card.append(tip("info", "Relais", "Si l'assistant principal est à court (limite gratuite, surcharge, plus de crédit), l'autre répond à sa place, dans la même discussion. Gemini gratuit : Google peut utiliser tes messages pour améliorer ses services."));
   return card;
 }
 
@@ -2063,6 +2120,7 @@ async function enableEncryption(onCode) {
   localStorage.setItem(ENC_CFG, JSON.stringify({ v: 1, cred, prf: { salt: prfSalt, kSalt, ...prfWrap }, rec: { salt: rSalt, ...recWrap }, since: todayISO() }));
   localStorage.removeItem(KEY); localStorage.removeItem(KEY + ".secours");
   if (aiMem) await setAiCfg(aiMem);
+  await chatSave();
   try { await idbClear(); } catch (e) {}
   scheduleCopy();
   onCode(code);
@@ -2074,6 +2132,7 @@ async function disableEncryption() {
   localStorage.removeItem(ENC_KEY); localStorage.removeItem(ENC_CFG);
   const ai = aiMem; dek = null;
   if (ai) await setAiCfg(ai);
+  await chatSave();
   try { await idbClear(); } catch (e) {}
   scheduleCopy();
 }
@@ -2171,7 +2230,7 @@ function encSection() {
         } })));
     return wrap;
   }
-  wrap.append(h("p", { text: "Chiffre tes données sur ce téléphone : même en copiant la mémoire de l'appli, personne ne peut les lire sans ton visage ou ta clé de secours." }),
+  wrap.append(h("p", { class: "muted small", text: "Illisibles sans ton visage ou ta clé de secours." }),
     h("div", { class: "btns" }, h("button", { class: "btn", type: "button", text: "Chiffrer mes données", onclick: encSetupSheet })));
   return wrap;
 }
@@ -2472,6 +2531,7 @@ function daySheet(iso, secId, agendaFirst) {
     h("span", { class: "dsh-time num", text: e.start || "Journée" }),
     h("span", { class: "main" }, h("span", { class: "name", text: e.title }), e.place ? h("span", { class: "sub", text: e.place }) : null))));
   const empty = !ops.length && !pend.length && !recs.length && !evs.length;
+  const pausedThatDay = (secId ? [sectionById(secId)] : liveSecs()).filter((x) => x && pausable(x) && pauseAt(x, iso));
   const addOp = () => { opSheet(null, secId || null); setTimeout(() => { const di = sheet.querySelector("input[type=date]"); if (di) di.value = iso; }, 30); };
   const content = h("div", { class: "dsh" },
     h("div", { class: "dsh-top" },
@@ -2483,7 +2543,8 @@ function daySheet(iso, secId, agendaFirst) {
         t.rev ? h("span", { class: "dsh-chip in", text: "Entrées +" + money(t.rev) }) : null,
         t.dep + t.inv ? h("span", { class: "dsh-chip out", text: "Sorties −" + money(t.dep + t.inv) }) : null,
         planned ? h("span", { class: "dsh-chip plan", text: "Prévu " + signed(planned) }) : null)) : null,
-    empty ? h("div", { class: "dsh-empty" }, h("p", { text: "Rien ce jour-là." })) : null,
+    pausedThatDay.length ? h("div", { class: "dsh-pause" }, pauseIcon(14), h("span", { text: `${pausedThatDay.map((x) => x.name).join(", ")} en pause` })) : null,
+    empty && !pausedThatDay.length ? h("div", { class: "dsh-empty" }, h("p", { text: "Rien ce jour-là." })) : null,
     agendaFirst ? gEv : null, gOps, gPend, gRec, agendaFirst ? null : gEv,
     h("div", { class: "btns dsh-btns" },
       h("button", { type: "button", class: "btn primary", text: "+ Opération ce jour", onclick: addOp }),
@@ -2576,6 +2637,391 @@ async function geminiAsk(messages, ctx, c) {
   throw lastErr || new Error("Pas de réponse.");
 }
 
+// ---------- 5.7 : mettre une activité en pause ----------
+// Une pause = des jours où tu ne peux pas travailler (vacances, voiture au garage). Ces jours-là ne comptent
+// ni comme une perte ni comme un jour sans revenu : ils sont neutres dans les moyennes, les conseils et la prévision.
+function cleanPauses(a) {
+  if (!Array.isArray(a)) return [];
+  const ok = (v) => typeof v === "string" && /^\d{4}-\d{2}-\d{2}$/.test(v);
+  return a.filter((p) => p && ok(p.from) && ok(p.to) && p.from <= p.to).map((p) => ({ from: p.from, to: p.to }))
+    .sort((x, y) => (x.from < y.from ? -1 : 1)).slice(-80);
+}
+function addDaysISO(iso, n) { const d = dateOf(iso); d.setDate(d.getDate() + n); return isoOf(d); }
+function pauseAt(sec, iso) {
+  const ps = sec && sec.pauses;
+  if (!ps || !ps.length) return null;
+  for (const p of ps) if (iso >= p.from && iso <= p.to) return p;
+  return null;
+}
+function nextPause(sec) { const t = todayISO(); return ((sec && sec.pauses) || []).find((p) => p.from > t) || null; }
+const pausable = (sec) => !!sec && sec.kind !== "perso";
+function pauseSecs(list) { return (list || liveSecs()).filter(pausable); }
+// Jour de repos : toutes les activités qui rapportent (ou celles demandées) sont en pause ce jour-là.
+function restDay(iso, list) { const ps = pauseSecs(list); return ps.length > 0 && ps.every((x) => !!pauseAt(x, iso)); }
+function restRange(from, to, list) {
+  const ps = pauseSecs(list);
+  if (!ps.length || !ps.every((x) => x.pauses && x.pauses.length)) return false;
+  let iso = from, n = 0;
+  while (iso <= to) { if (n++ > 40 || !restDay(iso, ps)) return false; iso = addDaysISO(iso, 1); }
+  return true;
+}
+function restDaysIn(from, to, list) {
+  const ps = pauseSecs(list);
+  if (!ps.length || !ps.every((x) => x.pauses && x.pauses.length)) return 0;
+  let iso = from, n = 0, k = 0;
+  while (iso <= to && k++ < 400) { if (restDay(iso, ps)) n++; iso = addDaysISO(iso, 1); }
+  return n;
+}
+function pausedDaysOf(sec, from, to) {
+  let n = 0;
+  for (const p of (sec && sec.pauses) || []) { const a = p.from > from ? p.from : from, b = p.to < to ? p.to : to; if (a <= b) n += Math.round((dateOf(b) - dateOf(a)) / 86400000) + 1; }
+  return n;
+}
+const pauseLabel = (p) => (p.from === p.to ? `le ${niceDate(p.from)}` : `du ${niceDate(p.from)} au ${niceDate(p.to)}`);
+function pauseState(sec) {
+  if (!pausable(sec)) return null;
+  const p = pauseAt(sec, todayISO());
+  if (p) return { now: true, p, text: p.to === todayISO() ? "En pause aujourd'hui" : `En pause jusqu'au ${niceDate(p.to)}` };
+  const n = nextPause(sec);
+  return n ? { now: false, p: n, text: `Pause prévue ${pauseLabel(n)}` } : null;
+}
+function pauseIcon(size) {
+  return s("svg", { viewBox: "0 0 20 20", width: String(size || 16), height: String(size || 16), "aria-hidden": "true", class: "pause-ic" },
+    s("rect", { x: "5", y: "4", width: "3.2", height: "12", rx: "1.2", fill: "currentColor" }), s("rect", { x: "11.8", y: "4", width: "3.2", height: "12", rx: "1.2", fill: "currentColor" }));
+}
+function pauseTag(sec) { const st = pauseState(sec); return st && st.now ? h("span", { class: "pause-tag" }, pauseIcon(12), h("span", { text: "Pause" })) : null; }
+function setPause(sec, from, to) {
+  const before = JSON.stringify(sec.pauses || []);
+  const list = (sec.pauses || []).concat([{ from, to }]).sort((x, y) => (x.from < y.from ? -1 : 1));
+  const out = [];
+  for (const p of list) { const last = out[out.length - 1]; if (last && p.from <= addDaysISO(last.to, 1)) { if (p.to > last.to) last.to = p.to; } else out.push({ ...p }); }
+  sec.pauses = out;
+  save(); render(null);
+  toast(`${sec.name} en pause ${pauseLabel({ from, to })}`, false, { label: "Annuler", fn: () => { sec.pauses = JSON.parse(before); save(); render(null); } });
+}
+function endPause(sec) {
+  const t = todayISO(), p = pauseAt(sec, t);
+  if (!p) return;
+  const before = JSON.stringify(sec.pauses);
+  sec.pauses = sec.pauses.filter((x) => !(x.from >= t && x.from <= t && x.to >= t));
+  for (const x of sec.pauses) if (x.from < t && x.to >= t) x.to = addDaysISO(t, -1);
+  save(); render(null);
+  toast(`${sec.name} reprend aujourd'hui`, false, { label: "Annuler", fn: () => { sec.pauses = JSON.parse(before); save(); render(null); } });
+}
+function pauseSheet(sec) {
+  if (menu.open) menu.close();
+  const t = todayISO(), cur = pauseAt(sec, t);
+  const status = h("p", { class: "small", "aria-live": "polite" });
+  const quick = (label, from, to) => h("button", { type: "button", class: "chip", text: label, onclick: () => { closeSheet(); setPause(sec, from, to); } });
+  const from = h("input", { type: "date", value: t, "aria-label": "Début de la pause" }), to = h("input", { type: "date", value: addDaysISO(t, 6), "aria-label": "Fin de la pause" });
+  const upcoming = (sec.pauses || []).filter((p) => p.to >= t);
+  const form = formWith(status,
+    h("div", { class: "ps-head" }, h("span", { class: "ps-ic" }, pauseIcon(22)), h("div", null, h("h2", { id: "sheet-title", text: "Mettre " + sec.name + " en pause" }),
+      h("p", { class: "muted small", text: "Ces jours ne comptent ni comme une perte, ni comme un jour sans travail." }))),
+    cur ? h("div", { class: "ps-now" }, h("strong", { text: pauseState(sec).text }),
+      h("button", { type: "button", class: "btn primary", text: "Reprendre aujourd'hui", onclick: () => { closeSheet(); endPause(sec); } })) : null,
+    h("div", { class: "chips ps-quick" },
+      quick("Aujourd'hui", t, t), quick("Demain", addDaysISO(t, 1), addDaysISO(t, 1)), quick("3 jours", t, addDaysISO(t, 2)),
+      quick("1 semaine", t, addDaysISO(t, 6)), quick("2 semaines", t, addDaysISO(t, 13))),
+    h("div", { class: "two" }, h("label", { class: "field" }, h("span", { text: "Du" }), from), h("label", { class: "field" }, h("span", { text: "Au" }), to)),
+    upcoming.length ? h("div", { class: "group ps-list" }, upcoming.map((p) => h("div", { class: "row ps-row" },
+      h("span", { class: "main" }, h("span", { class: "name", text: capFirst(pauseLabel(p)) }), h("span", { class: "sub", text: `${pausedDaysOf(sec, p.from, p.to)} jour${p.from === p.to ? "" : "s"}` })),
+      h("button", { type: "button", class: "link small danger-link", text: "Retirer", onclick: () => { sec.pauses = sec.pauses.filter((x) => x !== p); save(); closeSheet(); render(null); toast("Pause retirée"); } })))) : null,
+    status,
+    h("div", { class: "btns" }, h("button", { class: "btn primary", type: "submit", text: "Mettre en pause" }), h("button", { class: "btn", type: "button", text: "Fermer", onclick: closeSheet })));
+  form.addEventListener("submit", (e) => {
+    e.preventDefault();
+    if (!isDate(from.value) || !isDate(to.value)) { status.textContent = "Choisis les deux dates."; status.className = "small loss"; return; }
+    if (to.value < from.value) { status.textContent = "La fin doit être après le début."; status.className = "small loss"; return; }
+    closeSheet(); setPause(sec, from.value, to.value);
+  });
+  openSheet(form);
+}
+// Bandeau discret en haut du dashboard et de l'activité.
+function pauseBanner(list) {
+  const now = list.filter((x) => { const st = pauseState(x); return st && st.now; });
+  if (!now.length) return null;
+  return h("div", { class: "pause-banner", role: "status" }, pauseIcon(14),
+    h("span", { text: now.length === 1 ? `${now[0].name} : ${pauseState(now[0]).text.toLowerCase()}` : `${now.map((x) => x.name).join(", ")} en pause` }),
+    now.length === 1 ? h("button", { type: "button", class: "link small", text: "Reprendre", onclick: () => endPause(now[0]) }) : null);
+}
+
+// ---------- 5.7 : conseiller toujours disponible (Claude et Gemini, un seul fil) ----------
+// L'appli garde la discussion. Si l'assistant principal est à court (limite, surcharge, crédit),
+// l'autre prend le relais avec le même fil et les mêmes données. Les liens ouvrent toujours tes conversations.
+const CHAT_KEY = "monAppli.chat";
+const PROV_NAME = { claude: "Claude", gemini: "Gemini" };
+function aiFor(p) { const c = aiCfg(); return c && c.accounts[p] ? { provider: p, ...c.accounts[p] } : null; }
+async function aiRelay(messages, ctxOf) {
+  const c = aiCfg();
+  if (!c) throw Object.assign(new Error("Assistant non activé."), { code: "nokey" });
+  const order = [c.primary].concat(Object.keys(c.accounts).filter((p) => p !== c.primary));
+  let first = null;
+  for (const p of order) {
+    try { const text = await aiAsk(messages, ctxOf(p), aiFor(p)); return { text, by: p, relayed: p !== c.primary }; }
+    catch (e) { if (!first) first = e; }
+  }
+  throw first || new Error("Pas de réponse.");
+}
+function chatSave() {
+  const keep = aiChat.slice(-60).map((m) => ({ role: m.role, content: String(m.content).slice(0, 8000), by: m.by || "", done: !!(m.done || m.added || m.undone) }));
+  return (async () => {
+    try {
+      if (!keep.length) { localStorage.removeItem(CHAT_KEY); return; }
+      if (encOn() && !dek) return;
+      localStorage.setItem(CHAT_KEY, JSON.stringify(encOn() ? await encJSON(keep) : keep));
+    } catch (e) {}
+  })();
+}
+async function chatLoad() {
+  try {
+    const o = JSON.parse(localStorage.getItem(CHAT_KEY) || "null");
+    if (!o) return;
+    const arr = o.iv && o.ct ? (dek ? await decJSON(o) : null) : o;
+    if (Array.isArray(arr)) aiChat = arr.filter((m) => m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string")
+      .map((m) => ({ role: m.role, content: m.content.slice(0, 8000), by: m.by === "claude" || m.by === "gemini" ? m.by : "", done: m.done === true })).slice(-60);
+  } catch (e) {}
+}
+// Liens fixes vers tes conversations (Claude et Gemini). Seules ces deux adresses sont acceptées.
+// (fonction autonome : clean() l'utilise dès le chargement)
+function cleanLink(u, p) {
+  const hosts = p === "claude" ? ["claude.ai"] : p === "gemini" ? ["gemini.google.com", "g.co", "aistudio.google.com"] : [];
+  if (typeof u !== "string" || u.length > 300) return "";
+  try { const x = new URL(u.trim()); return x.protocol === "https:" && !x.username && !x.password && hosts.includes(x.hostname) ? x.href : ""; } catch (e) { return ""; }
+}
+const LINK_HOME = { claude: "https://claude.ai/new", gemini: "https://gemini.google.com/app" };
+// Le texte complet pour une conversation : consignes, résumé, analyse, dernière discussion et toutes les données.
+function advisorText(p) {
+  const withNotes = p !== "gemini" || (aiCfg() ? aiCfg().notes : false);
+  const recent = aiChat.slice(-10).map((m) => `${m.role === "user" ? "Moi" : PROV_NAME[m.by] || "Assistant"} : ${m.content.slice(0, 600)}`).join("\n");
+  return `Voici mes données « Mes comptes » à jour (${longDate(todayISO())}). Utilise-les pour me conseiller.
+Si je te décris une opération, réponds avec un bloc #MESCOMPTES (format ci-dessous) : je le colle dans l'appli avec « Coller depuis Claude ».
+
+${AI_RULES}
+
+${recent ? "Notre dernière discussion dans l'appli :\n" + recent + "\n\n" : ""}${aiContext(withNotes)}`;
+}
+async function sendToAdvisor(p, msgEl) {
+  const text = advisorText(p);
+  const link = cleanLink((data.settings.links || {})[p], p) || LINK_HOME[p];
+  const copy = navigator.clipboard ? navigator.clipboard.writeText(text) : Promise.reject();
+  lockHold(); window.open(link, "_blank", "noopener");
+  copy.then(() => { if (msgEl) msgEl.textContent = `Données copiées. Dans ${PROV_NAME[p]}, colle-les (appui long, Coller) puis pose ta question.`; toast("Données copiées", false); },
+    () => { if (msgEl) msgEl.textContent = "Le téléphone a refusé la copie. Utilise « Envoyer le fichier »."; });
+}
+async function shareAdvisorFile() {
+  const file = new File([JSON.stringify(backupPayload(), null, 1)], backupName(), { type: "application/json" });
+  await shareFile(file);
+}
+function linkSheet(p) {
+  const cur = (data.settings.links || {})[p] || "";
+  const inp = h("input", { type: "url", inputmode: "url", autocomplete: "off", spellcheck: "false", value: cur, placeholder: p === "claude" ? "https://claude.ai/chat/…" : "https://gemini.google.com/app/…", "aria-label": "Lien de la conversation" });
+  const status = h("p", { class: "small", "aria-live": "polite" });
+  const form = formWith(status,
+    h("h2", { id: "sheet-title", text: "Ma conversation " + PROV_NAME[p] }),
+    h("ol", { class: "steps" }, (p === "claude"
+      ? ["Ouvre ta conversation « Conseiller » dans Claude.", "Touche le titre en haut, puis « Partager » ou « Copier le lien ».", "Colle le lien ici."]
+      : ["Ouvre ta conversation dans Gemini.", "Copie l'adresse de la page (menu, Partager, Copier le lien).", "Colle le lien ici."]).map((x) => h("li", { text: x }))),
+    h("label", { class: "field" }, h("span", { text: "Lien" }), inp), status,
+    h("div", { class: "btns" }, h("button", { class: "btn primary", type: "submit", text: "Enregistrer" }),
+      cur ? h("button", { class: "btn", type: "button", text: "Retirer", onclick: () => { data.settings.links = { ...(data.settings.links || {}), [p]: "" }; save(); closeSheet(); render(null); toast("Lien retiré"); } }) : null,
+      h("button", { class: "btn", type: "button", text: "Annuler", onclick: closeSheet })));
+  form.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const v = cleanLink(inp.value, p);
+    if (!v) { status.textContent = p === "claude" ? "Le lien doit commencer par https://claude.ai/" : "Le lien doit commencer par https://gemini.google.com/"; status.className = "small loss"; return; }
+    data.settings.links = { ...(data.settings.links || {}), [p]: v }; save(); closeSheet(); render(null); toast("Conversation enregistrée");
+  });
+  openSheet(form);
+}
+// Le point d'entrée « Conseiller » : parler ici, ou ouvrir tes conversations Claude et Gemini.
+function advisorHub() {
+  const c = aiCfg(), msg = h("p", { class: "small muted", "aria-live": "polite" });
+  const links = data.settings.links || {};
+  const convo = (p) => h("div", { class: "adv-conv" },
+    h("button", { type: "button", class: "adv-open adv-" + p, onclick: () => sendToAdvisor(p, msg) },
+      h("span", { class: "adv-logo", "aria-hidden": "true", text: p === "claude" ? "C" : "G" }),
+      h("span", { class: "adv-txt" }, h("strong", { text: PROV_NAME[p] }), h("span", { text: links[p] ? "Ma conversation" : "Nouvelle" }))),
+    h("button", { type: "button", class: "adv-set", "aria-label": "Lien de ma conversation " + PROV_NAME[p], onclick: () => linkSheet(p) }, ic("gear", 18)));
+  const status = c ? `${PROV_NAME[c.primary]}${Object.keys(c.accounts).length > 1 ? ", relais " + PROV_NAME[Object.keys(c.accounts).find((x) => x !== c.primary)] : ""}` : "Gratuit avec Gemini";
+  return h("section", { class: "card adv-hub" },
+    h("div", { class: "card-head" }, h("h2", { text: "Conseiller" }), h("span", { class: "muted small", text: status })),
+    h("button", { type: "button", class: "adv-here", onclick: () => (c ? assistantSheet() : aiSetupSheet()) },
+      h("span", { class: "adv-here-ic" }, chatIcon()), h("span", { class: "adv-txt" }, h("strong", { text: c ? "Parler ici" : "Activer l'assistant" }), h("span", { text: c ? "Il connaît tous tes chiffres" : "Gratuit, sans carte bancaire" }))),
+    h("div", { class: "adv-convs" }, convo("claude"), convo("gemini")),
+    msg,
+    h("div", { class: "adv-more" },
+      h("button", { type: "button", class: "link small", text: "Envoyer le fichier", onclick: shareAdvisorFile }),
+      h("button", { type: "button", class: "link small", text: "Coller depuis Claude", onclick: () => claudeImport() }),
+      tip("info", "", "Claude et Gemini reçoivent tes chiffres, ton analyse et ta dernière discussion : tu changes de l'un à l'autre sans rien perdre. Dans l'appli, si l'assistant principal est à court, l'autre répond à sa place.")));
+}
+
+// ---------- 5.7 : sauvegarde complète, lisible par Claude ----------
+function backupName() { return "mes-comptes-" + todayISO() + ".json"; }
+function backupPayload() {
+  const adv = data.ops.length ? advice().map((x) => `[${LEVELS[x.level].label}] ${x.title} : ${x.text}`) : [];
+  const hs = data.ops.length ? healthScore() : null;
+  return { app: "monAppli", version: VERSION, exporteLe: new Date().toISOString(),
+    pourClaude: {
+      lisezMoi: "Sauvegarde complète de l'appli « Mes comptes » (iPhone). data contient tout : activités (sections, avec pauses), opérations (ops, montants en centimes, type rev = revenu, dep = dépense, inv = investi), paiements attendus (pending), récurrent, objectifs (goals), agenda (events), notes (notesList) et réglages. Net = revenus − dépenses − investi − URSSAF. Pour ajouter quelque chose, réponds avec un bloc #MESCOMPTES.",
+      resume: summaryText().replace(/\nMa question : $/, ""),
+      sante: hs ? `${hs.score}/100 (${hs.label})` : "",
+      analyse: adv },
+    data: { ...data, trash: [], lastExport: todayISO() } };
+}
+
+// ---------- 5.7 : protéger les données ----------
+let storeState = "inconnu";
+async function protectStorage() {
+  try {
+    if (!navigator.storage || !navigator.storage.persist) { storeState = "non géré"; return; }
+    storeState = (await navigator.storage.persisted()) || (await navigator.storage.persist()) ? "protégé" : "standard";
+  } catch (e) { storeState = "standard"; }
+}
+function safetyCard() {
+  const age = data.lastExport ? daysSince(data.lastExport) : null;
+  const ok = age !== null && age <= 7;
+  return h("section", { class: "card safety" + (ok ? " ok" : "") },
+    h("div", { class: "card-head" }, h("h2", { text: "Mes données à l'abri" }),
+      tip("info", "", "Tes données vivent sur ce téléphone. iOS ne les efface pas tant que l'appli reste sur l'écran d'accueil, mais elles disparaissent si tu supprimes l'icône, et parfois si le téléphone est plein. La sauvegarde dans iCloud Drive est la seule protection totale : un geste par semaine suffit.")),
+    h("div", { class: "safe-rows" },
+      h("div", { class: "safe-row" }, h("span", { class: "safe-dot " + (ok ? "on" : "off") }), h("span", { text: "Sauvegarde iCloud" }), h("strong", { class: ok ? "gain" : "loss", text: age === null ? "Jamais" : age === 0 ? "Aujourd'hui" : `Il y a ${age} j` })),
+      h("div", { class: "safe-row" }, h("span", { class: "safe-dot on" }), h("span", { text: "Copies sur le téléphone" }), h("strong", { text: "Automatiques" })),
+      h("div", { class: "safe-row" }, h("span", { class: "safe-dot " + (storeState === "protégé" ? "on" : "mid") }), h("span", { text: "Stockage" }), h("strong", { text: storeState === "protégé" ? "Protégé" : "Écran d'accueil" }))),
+    h("div", { class: "btns" },
+      h("button", { class: "btn primary", type: "button", text: "Sauvegarder", onclick: exportData }),
+      h("label", { class: "btn" }, "Restaurer", h("input", { type: "file", accept: "application/json,.json", hidden: true, onchange: importData }))));
+}
+
+// ---------- 5.7 : repartir à zéro (comme Ctrl+R) ----------
+// Lancement à froid ou retour après 30 min : Dashboard, mois en cours, rien d'ouvert.
+const KEEP_ROUTE = "monAppli.keepRoute";
+let awayAt = 0;
+function freshState() {
+  gran = "month"; offset = 0; exState.cum = false;
+  if (sheet.open) closeSheet();
+  if (menu.open) menu.close();
+  dropPeeks();
+}
+function freshStart() {
+  freshState();
+  window.scrollTo(0, 0);
+  if (location.hash && location.hash !== "#/" && location.hash !== "#") { navDir = "fade"; location.replace("#/"); }
+  else render("fade");
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") awayAt = Date.now();
+  else if (awayAt && Date.now() - awayAt > 30 * 60000 && Date.now() > lockHoldUntil) { awayAt = 0; freshState(); if (location.hash && location.hash !== "#/") location.replace("#/"); }
+});
+// Tirer vers le bas en haut de la page : tout se recalcule et l'appli vérifie sa mise à jour.
+let swReg = null;
+(function pullToRefresh() {
+  const ind = h("div", { class: "ptr", "aria-hidden": "true" }, h("span", { class: "ptr-spin" }));
+  document.body.append(ind);
+  let p = null;
+  const busy = () => sheet.open || menu.open || document.getElementById("lock") || document.querySelector("dialog.ask[open]") || document.body.classList.contains("gesturing");
+  document.addEventListener("touchstart", (e) => {
+    p = null;
+    if (e.touches.length !== 1 || busy() || window.scrollY > 2) return;
+    if (e.target.closest && e.target.closest("input, textarea, select, [contenteditable], .chart svg, .ex-plot, .nswipe, .reo-handle")) return;
+    p = { y: e.touches[0].clientY, x: e.touches[0].clientX, d: 0, axis: null };
+  }, { passive: true });
+  document.addEventListener("touchmove", (e) => {
+    if (!p) return;
+    const t = e.touches[0], dy = t.clientY - p.y, dx = t.clientX - p.x;
+    if (!p.axis) { if (Math.abs(dy) < 8 && Math.abs(dx) < 8) return; p.axis = dy > 0 && Math.abs(dy) > Math.abs(dx) * 1.4 ? "y" : "no"; }
+    if (p.axis !== "y" || window.scrollY > 2) { ind.classList.remove("show", "ready"); return; }
+    p.d = dy;
+    const k = Math.min(1, dy / 110);
+    ind.classList.add("show"); ind.classList.toggle("ready", dy > 110);
+    ind.style.setProperty("--k", k.toFixed(3));
+  }, { passive: true });
+  const end = () => {
+    if (!p) return;
+    const go0 = p.axis === "y" && p.d > 110; p = null;
+    if (!go0) { ind.classList.remove("show", "ready"); return; }
+    ind.classList.add("spin");
+    setTimeout(() => {
+      applyRecurring(); dropPeeks(); render("fade");
+      ind.classList.remove("show", "ready", "spin");
+      if (swReg) swReg.update().catch(() => {});
+      toast("À jour");
+    }, 450);
+  };
+  document.addEventListener("touchend", end, { passive: true });
+  document.addEventListener("touchcancel", () => { p = null; ind.classList.remove("show", "ready"); }, { passive: true });
+})();
+
+// ---------- 5.7 : glisser une note, comme dans l'app Notes ----------
+// Vers la droite : Épingler. Vers la gauche : Déplacer et Supprimer. Glisser jusqu'au bout : l'action se fait.
+let openSwipe = null;
+function closeOpenSwipe(except) { if (openSwipe && openSwipe !== except) { openSwipe.close(); openSwipe = null; } }
+document.addEventListener("touchstart", (e) => { if (openSwipe && !(e.target.closest && e.target.closest(".nswipe.open"))) closeOpenSwipe(); }, { passive: true, capture: true });
+function swipeRow(row, left, right) {
+  const act = (a) => h("button", { type: "button", class: "ns-act " + a.cls, "aria-label": a.label, tabindex: "-1", onclick: (e) => { e.stopPropagation(); ctl.close(); a.fn(); } }, a.icon, h("span", { class: "ns-lab", text: a.short }));
+  const L = h("div", { class: "ns-side ns-left" }, left.map(act)), R = h("div", { class: "ns-side ns-right" }, right.map(act));
+  const box = h("div", { class: "nswipe" }, L, R, row);
+  const AW = 74, nl = left.length * AW, nr = right.length * AW;
+  let x = 0, st = null, moved = 0;
+  const set = (v, anim) => {
+    x = v;
+    row.style.transition = anim ? "transform .42s cubic-bezier(.22,.9,.28,1)" : "none";
+    row.style.transform = v ? `translate3d(${v}px,0,0)` : "";
+    box.classList.toggle("show-l", v > 0); box.classList.toggle("show-r", v < 0);
+    L.style.setProperty("--w", Math.max(0, v) + "px"); R.style.setProperty("--w", Math.max(0, -v) + "px");
+  };
+  const ctl = { close: () => { set(0, true); box.classList.remove("open"); } };
+  row.addEventListener("touchstart", (e) => {
+    st = null;
+    if (e.touches.length !== 1 || e.touches[0].clientX <= EDGE || row.closest(".pin-stack:not(.open)")) return;
+    st = { x: e.touches[0].clientX, y: e.touches[0].clientY, base: x, axis: null, W: box.clientWidth };
+  }, { passive: true });
+  row.addEventListener("touchmove", (e) => {
+    if (!st) return;
+    const t = e.touches[0], dx = t.clientX - st.x, dy = t.clientY - st.y;
+    if (!st.axis) { if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return; st.axis = Math.abs(dx) > Math.abs(dy) ? "x" : "y"; if (st.axis === "x") closeOpenSwipe(ctl); }
+    if (st.axis !== "x") return;
+    if (e.cancelable) e.preventDefault();
+    let v = st.base + dx;
+    if (v > 0 && !nl) v = 0; if (v < 0 && !nr) v = 0;
+    const lim = st.W * 0.9; if (Math.abs(v) > lim) v = Math.sign(v) * lim;
+    moved = Date.now();
+    set(v, false);
+    box.classList.toggle("full", Math.abs(v) > st.W * 0.55);
+  }, { passive: false });
+  const end = () => {
+    if (!st || st.axis !== "x") { st = null; return; }
+    const W = st.W; st = null;
+    box.classList.remove("full");
+    if (x > W * 0.55 && left.length) { set(0, true); box.classList.remove("open"); left[0].fn(); return; }
+    if (x < -W * 0.55 && right.length) { set(0, true); box.classList.remove("open"); right[right.length - 1].fn(); return; }
+    if (x > nl * 0.5) { set(nl, true); box.classList.add("open"); openSwipe = ctl; }
+    else if (x < -nr * 0.5) { set(-nr, true); box.classList.add("open"); openSwipe = ctl; }
+    else ctl.close();
+  };
+  row.addEventListener("touchend", end, { passive: true });
+  row.addEventListener("touchcancel", end, { passive: true });
+  row.addEventListener("click", (e) => { if (Date.now() - moved < 400 || box.classList.contains("open")) { e.preventDefault(); e.stopImmediatePropagation(); if (box.classList.contains("open") && Date.now() - moved >= 400) { ctl.close(); openSwipe = null; } } }, true);
+  return box;
+}
+function folderIcon() {
+  return s("svg", { viewBox: "0 0 20 20", width: "20", height: "20", "aria-hidden": "true" },
+    s("path", { d: "M2.5 6.2a1.7 1.7 0 011.7-1.7h3.4l1.7 1.8h6.5a1.7 1.7 0 011.7 1.7v6.6a1.7 1.7 0 01-1.7 1.7H4.2a1.7 1.7 0 01-1.7-1.7z", fill: "none", stroke: "currentColor", "stroke-width": "1.7", "stroke-linejoin": "round" }));
+}
+function notePinToggle(n) { n.pinned = !n.pinned; n.updated = n.updated || new Date().toISOString(); save(); render(null); toast(n.pinned ? "Note épinglée" : "Note désépinglée"); }
+function noteTrash(n) {
+  const entry = trashPut("note", n, noteTitle(n));
+  data.notesList = data.notesList.filter((x) => x !== n);
+  trashed(entry, "Note supprimée");
+}
+function swipeNote(row, n) {
+  const pin = s("svg", { viewBox: "0 0 20 20", width: "20", height: "20", "aria-hidden": "true" }, s("path", { d: "M7 3h6l-1 5 3 3H5l3-3zM10 11v6", fill: "none", stroke: "currentColor", "stroke-width": "1.8", "stroke-linejoin": "round", "stroke-linecap": "round" }));
+  return swipeRow(row,
+    [{ cls: "ns-pin", label: n.pinned ? "Désépingler" : "Épingler", short: n.pinned ? "Retirer" : "Épingler", icon: pin, fn: () => notePinToggle(n) }],
+    [{ cls: "ns-move", label: "Déplacer", short: "Déplacer", icon: folderIcon(), fn: () => noteMoveSheet(n) },
+     { cls: "ns-del", label: "Supprimer", short: "Supprimer", icon: trashIcon(20), fn: () => noteTrash(n) }]);
+}
+
 // ---------- Apparence : couleur de l'appli ----------
 function applyTheme() {
   const a = ACCENTS[data.settings.accent] || ACCENTS.bleu, root = document.documentElement.style;
@@ -2584,7 +3030,7 @@ function applyTheme() {
 function themeCard() {
   const cur = ACCENTS[data.settings.accent] ? data.settings.accent : "bleu";
   return h("section", { class: "card backup" }, h("div", { class: "card-head" }, h("h2", { text: "Apparence" })),
-    h("p", { text: "La couleur des boutons, des liens et des repères. Le vert et le rouge des montants ne changent pas." }),
+
     h("div", { class: "accents", role: "radiogroup", "aria-label": "Couleur de l'appli" }, Object.entries(ACCENTS).map(([k, [label, hex]]) => {
       const dot = h("span", { class: "acc-dot" }); dot.style.background = hex;
       return h("button", { type: "button", class: "acc" + (k === cur ? " on" : ""), role: "radio", "aria-checked": String(k === cur), onclick: () => { data.settings.accent = k; save(); applyTheme(); render(null); toast("Couleur : " + label); } },
@@ -2595,19 +3041,13 @@ function themeCard() {
 // ---------- Sauvegarde ----------
 function backupView() {
   return [...pageHeader("Réglages et sauvegarde"),
+    safetyCard(),
     securityCard(),
     aiSettingsCard(),
     themeCard(),
     h("a", { class: "arch-btn trash-link", href: "#/corbeille" }, trashIcon(20), h("span", { text: "Corbeille" }), h("span", { class: "arch-count", text: String(data.trash.length) })),
     bankCard(),
-    h("section", { class: "card backup" },
-      h("div", { class: "card-head" }, h("h2", { text: "Sauvegarde dans iCloud" })),
-      h("p", { text: "Tes données restent sur ce téléphone. Une sauvegarde dans iCloud te protège si tu perds ou changes de téléphone, et sert à passer tes données sur le PC. Touche « Sauvegarder », puis « Enregistrer dans Fichiers » et choisis iCloud Drive." }),
-      h("p", { text: data.lastExport ? `Dernière sauvegarde : ${niceDate(data.lastExport)}.` : "Aucune sauvegarde pour l'instant." }),
-      h("div", { class: "btns" },
-        h("button", { class: "btn primary", type: "button", text: "Sauvegarder", onclick: exportData }),
-        h("label", { class: "btn" }, "Restaurer",
-          h("input", { type: "file", accept: "application/json,.json", hidden: true, onchange: importData })))),
+    safetyCard(),
     copiesCard(),
     h("section", { class: "card backup" },
       h("div", { class: "card-head" }, h("h2", { text: "Export tableur" })),
@@ -2623,7 +3063,9 @@ function activityView(sec, tab) {
   const view = [
     h("a", { class: "crumb", href: "#/activites", onclick: () => { navDir = "right"; }, text: "‹ Activités" }),
     ...pageHeader(sec.name, h("div", { class: "top-actions" }, pinBtn,
+      pausable(sec) && !sec.archived ? h("button", { class: "round pause-btn" + (pauseAt(sec, todayISO()) ? " on" : ""), type: "button", "aria-label": "Pause", onclick: () => pauseSheet(sec) }, pauseIcon(16)) : null,
       h("button", { class: "link", type: "button", text: "Modifier", onclick: () => sectionSheet(sec) })), sec),
+    !sec.archived ? pauseBanner([sec]) : null,
     tab === "resume" && !sec.archived ? pager(sec.id) : null,
     sec.archived ? h("div", { class: "banner", role: "status" }, h("span", { text: "Activité archivée : elle n'apparaît plus dans tes listes." }),
       h("button", { class: "link", type: "button", text: "Relancer", onclick: () => reviveSection(sec) })) : null,
@@ -2686,6 +3128,7 @@ function menuActions(sec, anchor) {
     a(sec.pinned ? "Désépingler du dashboard" : "Épingler sur le dashboard", () => {
       sec.pinned = !sec.pinned; save(); render("fade"); toast(sec.pinned ? "Activité épinglée" : "Activité désépinglée"); openMenu();
     }),
+    pausable(sec) ? a(pauseAt(sec, todayISO()) ? "En pause : reprendre ou modifier" : "Mettre en pause", () => { menu.close(); pauseSheet(sec); }) : null,
     a("Archiver (garder l'historique)", () => archiveSection(sec)),
     a(sec.premium ? "Supprimer (activité protégée)" : "Supprimer l'activité", () => { menu.close(); deleteSection(sec); }, "danger"));
   anchor.after(box);
@@ -2702,6 +3145,7 @@ function actionSheet(sec) {
     }),
     act("Modifier (nom, couleur, type, URSSAF)", () => sectionSheet(sec)),
     act("Voir les opérations", () => go(actHref(sec, "operations"), "left")),
+    pausable(sec) ? act(pauseAt(sec, todayISO()) ? "En pause : reprendre ou modifier" : "Mettre en pause (vacances, repos)", () => pauseSheet(sec)) : null,
     act("Archiver (garder l'historique, retirer de l'écran)", () => archiveSection(sec)),
     act(sec.premium ? "Supprimer (activité protégée)" : "Supprimer l'activité", () => deleteSection(sec), "danger"),
     act("Annuler", () => {}, "cancel")));
@@ -2927,7 +3371,7 @@ function urssafPeriods(n) {
 const paidFor = (key) => data.urssafPaid.filter((u) => u.period === key).reduce((a, u) => a + u.cents, 0);
 function urssafView() {
   const taxed = data.sections.filter(everTaxed);
-  const view = [...pageHeader("URSSAF"), h("p", { class: "lead", text: "Les cotisations se calculent sur ce que tu encaisses, pas sur ton bénéfice. L'appli met la bonne somme de côté à chaque revenu." })];
+  const view = [...pageHeader("URSSAF"), tip("info", "Comment c'est calculé", "Les cotisations se calculent sur ce que tu encaisses, pas sur ton bénéfice. L'appli met la bonne somme de côté à chaque revenu.")];
   if (!taxed.length) {
     view.push(h("div", { class: "empty" }, h("p", { text: "Aucune activité n'a de taux URSSAF. Si tu es micro-entrepreneur, appuie longuement sur une activité, puis Modifier, et choisis son statut." })));
   } else {
@@ -3075,7 +3519,10 @@ function fcWindow() {
 function forecastSection(sec) {
   const past = [], w = fcWindow();
   for (const off of w.offs) {
-    const r = monthRange(off), x = totals(between(opsOf(sec.id), r.from, r.to)), k = off === 0 ? w.scale : 1;
+    const r = monthRange(off), x = totals(between(opsOf(sec.id), r.from, r.to));
+    // Mois avec une pause : on ramène au mois entier travaillé, pour ne pas tirer la tendance vers le bas.
+    const dim = Number(r.to.slice(8)), pd = sec.kind === "perso" ? 0 : pausedDaysOf(sec, r.from, off === 0 ? todayISO() : r.to);
+    const span = off === 0 ? dim / w.scale : dim, k = (off === 0 ? w.scale : 1) * (pd > 0 && pd < span - 3 ? span / (span - pd) : 1);
     past.push({ net: Math.round(x.net * k), rev: Math.round(x.rev * k) });
   }
   const revs = past.map((p) => p.rev), nets = past.map((p) => p.net);
@@ -3110,6 +3557,8 @@ function forecastSection(sec) {
     trend = slope > Math.abs(base) * 0.05 ? "hausse" : slope < -Math.abs(base) * 0.05 ? "baisse" : "stable";
     why = "Activité de service : elle suit ton temps de travail, donc la prévision reste proche de ton rythme actuel.";
   }
+  // Pauses déjà prévues : le mois concerné rapporte moins, sans être une baisse.
+  if (sec.kind !== "perso") for (let k = 1; k <= 6; k++) { const r = monthRange(k), dim = Number(r.to.slice(8)), pd = pausedDaysOf(sec, r.from, r.to); if (pd) out[k - 1] = Math.round((out[k - 1] * (dim - Math.min(dim, pd))) / dim); }
   return { past: nets, future: out, trend, why };
 }
 function forecastBlock() {
@@ -3518,8 +3967,10 @@ function chartTitle() {
 }
 // scopeOps : opérations concernées. parts : activités à dessiner chacune dans sa couleur (dashboard).
 // Sans parts (page d'une activité) : barres de ce qui entre (revenus) et de ce qui sort (dépenses, investi).
-function lineChart(scopeOps, parts, enter, big) {
+function lineChart(scopeOps0, parts, enter, big) {
   const bk = chartBuckets();
+  // Une seule passe sur toutes les opérations : on ne garde que la période affichée (plus rapide avec des années de données).
+  const scopeOps = bk.length ? between(scopeOps0, bk[0].from, bk[bk.length - 1].to) : scopeOps0;
   const sums = bk.map((b) => totals(between(scopeOps, b.from, b.to)));
   const total = bk.map((b) => pocketOf(between(scopeOps, b.from, b.to)));
   const flows = !parts;
@@ -3548,6 +3999,10 @@ function lineChart(scopeOps, parts, enter, big) {
       s("feGaussianBlur", { in: "SourceGraphic", stdDeviation: "1.5", result: "b" }),
       s("feMerge", null, s("feMergeNode", { in: "b" }), s("feMergeNode", { in: "SourceGraphic" })))));
   for (const gv of [max, (max + min) / 2, min]) if (Math.abs(y(gv) - zeroY) > 8) svg.append(s("line", { class: "grid", x1: 0, x2: W, y1: y(gv), y2: y(gv) }));
+  // Jours de pause : une bande grise, ni gain ni perte.
+  const rr = currentRoute(), pSecs = parts || (rr.page === "act" && rr.sec ? [rr.sec] : null);
+  const rest = bk.map((b) => b.from === b.to && restDay(b.from, pSecs));
+  rest.forEach((on, i) => { if (on) svg.append(s("rect", { class: "rest-band", x: Math.max(0, x(i) - band / 2), y: top - 6, width: Math.min(band, W), height: base - top + 6, rx: 3 })); });
   const guide = s("line", { class: "guide", x1: -10, x2: -10, y1: top - 6, y2: base });
   svg.append(guide);
   if (flows) {
@@ -3585,7 +4040,8 @@ function lineChart(scopeOps, parts, enter, big) {
     guide.setAttribute("x1", x(i)); guide.setAttribute("x2", x(i));
     dot.setAttribute("cx", x(i)); dot.setAttribute("cy", y(total[i]));
     dot.setAttribute("class", "pt " + (total[i] >= 0 ? "pt-up" : "pt-dn"));
-    if (bk[i].future) { cap.replaceChildren(h("strong", { class: "muted", text: `${bk[i].long} : pas encore passé` })); dot.setAttribute("cx", -20); return; }
+    if (bk[i].future) { cap.replaceChildren(h("strong", { class: "muted", text: `${bk[i].long} : ${rest[i] ? "pause prévue" : "pas encore passé"}` })); dot.setAttribute("cx", -20); return; }
+    if (rest[i] && !total[i]) { cap.replaceChildren(h("strong", { class: "muted", text: `${bk[i].long} : en pause` })); return; }
     cap.replaceChildren(h("strong", { class: tone(total[i]), text: `${arrowOf(total[i])}${bk[i].long} : ${signed(total[i])}` }));
     if (flows) {
       const t = sums[i];
@@ -3628,8 +4084,8 @@ function lineChart(scopeOps, parts, enter, big) {
     if (Math.abs(dx) > 40 && Math.abs(dx) > Math.abs(dy) * 1.3) { if (dx > 0) { offset--; render("right"); } else if (offset < 0) { offset++; render("left"); } }
   }, { passive: true });
   const title = h("h2", { text: chartTitle() });
-  const tools = h("div", { class: "ch-tools" }, big ? null : h("button", { type: "button", class: "round ch-expand", "aria-label": "Afficher le graphique en grand", onclick: () => chartFull(scopeOps, parts) }, expandIcon()));
-  if (!big) { title.classList.add("ch-title"); title.addEventListener("click", () => chartFull(scopeOps, parts)); }
+  const tools = h("div", { class: "ch-tools" }, big ? null : h("button", { type: "button", class: "round ch-expand", "aria-label": "Afficher le graphique en grand", onclick: () => chartFull(scopeOps0, parts) }, expandIcon()));
+  if (!big) { title.classList.add("ch-title"); title.addEventListener("click", () => chartFull(scopeOps0, parts)); }
   card = h("section", { class: "card chart" + (big ? " chart-big" : "") + (enter ? " ch-in-" + enter : "") },
     h("div", { class: "card-head" }, title, tools), svg, legend, cap);
   return card;
@@ -3657,7 +4113,7 @@ function activitiesTable(scopeOps) {
       const so = ops.filter((o) => o.sectionId === sec.id), t = totals(so), urs = urssafOf(so), net = t.net - urs;
       T.rev += t.rev; T.dep += t.dep; T.inv += t.inv; T.urs += urs;
       const row = activityButton(sec, "at-row", [
-        h("span", { class: "at-head" }, secDot(sec), h("span", { class: "at-name", text: sec.name }), sec.pinned ? pinIcon() : null,
+        h("span", { class: "at-head" }, secDot(sec), h("span", { class: "at-name", text: sec.name }), sec.pinned ? pinIcon() : null, pauseTag(sec),
           h("span", { class: "at-net num " + tone(net) }, arrowOf(net) + signed(net), h("span", { class: "at-netlab", text: " net" }))),
         h("span", { class: "at-cells" + (k === "perso" ? " two" : everTaxed(sec) ? "" : " three") },
           k === "perso" ? null : cell("Revenus", money(t.rev)),
@@ -3669,7 +4125,7 @@ function activitiesTable(scopeOps) {
     }
   }
   if (idle.length) card.append(h("p", { class: "at-idle" }, h("span", { class: "at-idle-lab", text: "Sans mouvement : " }),
-    idle.map((sec, i) => [activityButton(sec, "at-idle-link", [secDot(sec), h("span", { text: sec.name })], "from-right"), i < idle.length - 1 ? ", " : ""]).flat()));
+    idle.map((sec, i) => [activityButton(sec, "at-idle-link", [secDot(sec), h("span", { text: sec.name + (pauseState(sec) && pauseState(sec).now ? " (en pause)" : "") })], "from-right"), i < idle.length - 1 ? ", " : ""]).flat()));
   const net = T.rev - T.dep - T.inv - T.urs;
   card.append(h("div", { class: "at-row at-total" },
     h("span", { class: "at-head" }, h("span", { class: "at-name", text: "Total" }),
@@ -4138,7 +4594,7 @@ function showLock(auto) {
 }
 async function forgotPin() {
   if (!(await ask({ title: "Code oublié", text: "Sans ton code, la seule solution est d'effacer toutes les données de cet appareil, puis de restaurer une sauvegarde iCloud. Écris EFFACER pour confirmer.", ok: "Tout effacer", typeToConfirm: "EFFACER" }))) return;
-  try { for (const k of [KEY, LOCK_KEY, ENC_KEY, ENC_CFG, AI_KEY]) localStorage.removeItem(k); } catch (e) {}
+  try { for (const k of [KEY, LOCK_KEY, ENC_KEY, ENC_CFG, AI_KEY, CHAT_KEY]) localStorage.removeItem(k); } catch (e) {}
   try { await idbClear(); } catch (e) {}
   location.reload();
 }
@@ -4195,7 +4651,7 @@ function securityCard() {
   const c = lockCfg();
   const card = h("section", { class: "card backup" }, h("div", { class: "card-head" }, h("h2", { text: "Verrouillage" })));
   if (!c) {
-    card.append(h("p", { text: "Protège l'appli par un code à 4 chiffres. Ensuite, tu pourras ajouter Face ID." }),
+    card.append(h("p", { class: "muted small", text: "Un code à 4 chiffres, puis Face ID." }),
       h("div", { class: "btns" }, h("button", { class: "btn primary", type: "button", text: "Activer un code", onclick: pinSetup })));
   } else {
     const faceLine = h("p", { class: "small", text: c.cred ? "▲ Face ID activé." : "Face ID : pas encore activé." });
@@ -4213,7 +4669,7 @@ function securityCard() {
         h("button", { class: "btn danger", type: "button", text: "Désactiver le code", onclick: () => pinVerify("Désactiver le code", () => { setLockCfg(null); render("fade"); toast("Code désactivé"); }) })));
   }
   card.append(h("h3", { class: "sub-h", text: "Chiffrement" }), encSection());
-  card.append(h("p", { class: "hint", text: "Le code empêche quelqu'un qui a ton téléphone en main d'ouvrir tes comptes. Tes données ne sont sur aucun serveur : personne ne peut y accéder à distance. La protection de base reste le code de ton iPhone." }));
+  card.append(tip("info", "À quoi ça sert", "Le code empêche quelqu'un qui a ton téléphone en main d'ouvrir tes comptes. Tes données ne sont sur aucun serveur : personne ne peut y accéder à distance."));
   return card;
 }
 
@@ -4685,7 +5141,7 @@ function trashed(entry, msg) {
   toast(msg + ". Dans la corbeille 30 jours.", true, { label: "Annuler", fn: () => { if (trashRestore(entry)) { render("fade"); toast("Restauré"); } } });
 }
 function trashView() {
-  const view = [...pageHeader("Corbeille et archives"), h("p", { class: "lead", text: `Ce que tu supprimes reste ici ${TRASH_DAYS} jours. Tu peux le remettre en place, ou le supprimer pour de bon.` })];
+  const view = [...pageHeader("Corbeille et archives"), h("p", { class: "lead small", text: `Gardé ${TRASH_DAYS} jours, puis effacé.` })];
   if (archivedSecs().length) view.push(h("button", { type: "button", class: "arch-btn", onclick: archivedSheet }, h("span", { text: "Activités archivées" }), h("span", { class: "arch-count", text: String(archivedSecs().length) })));
   if (!data.trash.length) { view.push(h("div", { class: "empty" }, h("p", { text: "La corbeille est vide." }))); return view; }
   view.push(h("div", { class: "group" }, data.trash.map((t) => {
@@ -4723,7 +5179,7 @@ function noteRow(n, showSec) {
     h("span", { class: "note-s" }, h("span", { class: "note-d num", text: noteWhen(n.updated) }), h("span", { text: notePreview(n) || "Pas de texte en plus" })),
     showSec && sec ? h("span", { class: "note-sec" }, secDot(sec, "sw"), sec.name) : null);
   longPress(b, () => noteActions(n));
-  return b;
+  return swipeNote(b, n);
 }
 function notesGroups(list, showSec) {
   const sorted = [...list].sort((a, b) => (a.updated < b.updated ? 1 : -1));
@@ -4748,8 +5204,7 @@ function notesView() {
     const q = norm(notesQuery.trim());
     const list = data.notesList.filter((n) => (notesFilter === "all" || (notesFilter === "gen" ? !n.sectionId : n.sectionId === notesFilter)) && (!q || norm(n.body).includes(q)));
     listBox.replaceChildren(...(list.length ? notesGroups(list, notesFilter === "all") : [h("div", { class: "empty" },
-      h("p", { text: q ? "Aucune note ne contient ce mot." : "Aucune note ici. Touche le crayon pour en écrire une." }))]),
-      list.length ? h("p", { class: "foot", text: "Appui long sur une note : renommer, épingler, déplacer, dupliquer, partager, supprimer." }) : null);
+      h("p", { text: q ? "Aucune note ne contient ce mot." : "Aucune note ici. Touche le crayon pour en écrire une." }))]));
   };
   search.addEventListener("input", () => { notesQuery = search.value; paint(); });
   const chip = (k, label, dot) => h("button", { type: "button", class: "chip", "aria-pressed": String(notesFilter === k), onclick: () => { notesFilter = k; render("fade"); } }, dot || null, label);
@@ -4867,7 +5322,7 @@ function recurringView() {
   const view = [...pageHeader("Récurrent")];
   if (!data.sections.length) { view.push(firstActivityCard()); return view; }
   if (!data.recurring.length) {
-    view.push(h("p", { class: "lead", text: "Abonnements, loyer, forfait, salaire… Ajoute-les une fois : ils s'enregistrent tout seuls à chaque échéance." }),
+    view.push(tip("info", "Comment ça marche", "Abonnements, loyer, forfait, salaire… Ajoute-les une fois : ils s'enregistrent tout seuls à chaque échéance."),
       h("div", { class: "empty" }, h("p", { text: "Rien pour l'instant." }),
         h("button", { class: "btn primary", type: "button", text: "Ajouter une opération récurrente", onclick: () => recurringSheet() })));
     return view;
@@ -5667,8 +6122,7 @@ function toast(msg, long, action) {
 async function exportData() {
   lockHold();
   const today = todayISO();
-  const payload = { app: "monAppli", version: VERSION, exporteLe: new Date().toISOString(), data: { ...data, lastExport: today } };
-  const file = new File([JSON.stringify(payload, null, 2)], "mes-comptes-sauvegarde-" + today + ".json", { type: "application/json" });
+  const file = new File([JSON.stringify(backupPayload(), null, 1)], backupName(), { type: "application/json" });
   if (!(await shareFile(file))) return;
   data.lastExport = today;
   save(); render("fade");
@@ -5742,6 +6196,13 @@ addEventListener("hashchange", () => {
       if (back) { data = clean(JSON.parse(back)); applyRecurring(); save(); }
     } else scheduleCopy();
   } catch (e) {}
+  try {
+    if (!sessionStorage.getItem(KEEP_ROUTE) && location.hash && location.hash !== "#/") history.replaceState(null, "", location.pathname + location.search);
+    sessionStorage.removeItem(KEEP_ROUTE);
+  } catch (e) {}
+  lastHash = location.hash;
+  if (!encOn()) chatLoad();
+  protectStorage();
   if (!showLock(true)) render("fade");
 })();
 
@@ -5752,10 +6213,12 @@ if ("serviceWorker" in navigator && location.protocol === "https:") {
   navigator.serviceWorker.addEventListener("controllerchange", () => {
     if (!hadController || reloaded) return;
     reloaded = true;
+    try { sessionStorage.setItem(KEEP_ROUTE, "1"); } catch (e) {}
     location.reload();
   });
   navigator.serviceWorker.register("sw.js", { scope: "./", updateViaCache: "none" })
     .then((reg) => {
+      swReg = reg;
       document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") reg.update().catch(() => {}); });
     })
     .catch(() => {});
