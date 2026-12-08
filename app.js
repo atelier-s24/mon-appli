@@ -5,7 +5,7 @@
 // - le texte saisi n'est jamais injecté en HTML (on crée les éléments un par un, jamais innerHTML) ;
 // - tout ce qui est chargé (stockage ou import) est revérifié champ par champ.
 
-const VERSION = "5.7.3";
+const VERSION = "5.7.4";
 const KEY = "monAppli.data";
 // Chiffrement (5.5) : données chiffrées dans ENC_KEY, réglages du coffre dans ENC_CFG.
 const ENC_KEY = "monAppli.enc", ENC_CFG = "monAppli.encfg";
@@ -1958,7 +1958,7 @@ function aiSetupSheet(want) {
   const sync = () => {
     const g = pv() === "gemini";
     modelWrap.hidden = g;
-    key.placeholder = g ? "AIza…" : "sk-ant-…";
+    key.placeholder = g ? "AQ.… ou AIza…" : "sk-ant-…";
     steps.replaceChildren(...(g ? ["Ouvre aistudio.google.com et connecte-toi avec un compte Google.", "Touche « Get API key », puis « Créer une clé ».", "Copie la clé et colle-la ici."]
       : ["Crée un compte développeur sur platform.claude.com (séparé de ton abonnement Claude).", "Ajoute du crédit et fixe une limite de dépense mensuelle.", "Crée une clé API, copie-la et colle-la ici."]).map((x) => h("li", { text: x })));
     privacy.textContent = g ? "Version gratuite : Google peut utiliser tes messages pour améliorer ses services. Par défaut, l'appli n'envoie pas tes notes à Gemini (réglable)." : "Tes chiffres et tes notes partent chez Anthropic seulement quand tu écris à l'assistant.";
@@ -1974,7 +1974,8 @@ function aiSetupSheet(want) {
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
     const k = key.value.trim(), g = pv() === "gemini";
-    if (g ? !/^AIza[0-9A-Za-z_\-]{30,}$/.test(k) : !/^sk-ant-[A-Za-z0-9_\-]{20,}$/.test(k)) { status.textContent = g ? "Cette clé n'a pas le bon format (elle commence par AIza)." : "Cette clé n'a pas le bon format (elle commence par sk-ant-)."; status.className = "small loss"; return; }
+    // Google donne maintenant des clés « AQ. » (nouveau format) ; les anciennes « AIza » restent valables.
+    if (g ? !/^(AIza[0-9A-Za-z_\-]{30,}|AQ\.[0-9A-Za-z_.\-]{20,})$/.test(k) : !/^sk-ant-[A-Za-z0-9_\-]{20,}$/.test(k)) { status.textContent = g ? "Cette clé n'a pas le bon format (elle commence par AQ. ou AIza)." : "Cette clé n'a pas le bon format (elle commence par sk-ant-)."; status.className = "small loss"; return; }
     status.textContent = "Test en cours…"; status.className = "small";
     let cfg;
     try {
