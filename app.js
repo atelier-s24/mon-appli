@@ -5,7 +5,7 @@
 // - le texte saisi n'est jamais injecté en HTML (on crée les éléments un par un, jamais innerHTML) ;
 // - tout ce qui est chargé (stockage ou import) est revérifié champ par champ.
 
-const VERSION = "5.7.2";
+const VERSION = "5.7.3";
 const KEY = "monAppli.data";
 // Chiffrement (5.5) : données chiffrées dans ENC_KEY, réglages du coffre dans ENC_CFG.
 const ENC_KEY = "monAppli.enc", ENC_CFG = "monAppli.encfg";
@@ -2896,6 +2896,27 @@ function safetyCard() {
       h("label", { class: "btn" }, "Restaurer", h("input", { type: "file", accept: "application/json,.json", hidden: true, onchange: importData }))));
 }
 
+// ---------- 5.7.3 : rappel obligatoire du mois « Sauvegarder mon app » ----------
+// Tant que la sauvegarde du mois n'est pas faite, la fenêtre revient à chaque ouverture de l'appli.
+const REMIND_KEY = "monAppli.remindShown";
+function backupDue() { return data.ops.length > 0 && (!data.lastExport || data.lastExport.slice(0, 7) < todayISO().slice(0, 7)); }
+function remindIfDue() {
+  if (!backupDue() || sheet.open || menu.open || document.getElementById("lock")) return false;
+  try { if (sessionStorage.getItem(REMIND_KEY)) return false; sessionStorage.setItem(REMIND_KEY, "1"); } catch (e) {}
+  const n = data.lastExport ? daysSince(data.lastExport) : null;
+  openSheet(h("div", { class: "remind" },
+    h("span", { class: "remind-ic", "aria-hidden": "true" }, s("svg", { viewBox: "0 0 24 24", width: "30", height: "30" },
+      s("path", { d: "M7 18.5h10.5a4 4 0 00.6-7.95A6 6 0 006.4 9.2 4.7 4.7 0 007 18.5z", fill: "none", stroke: "currentColor", "stroke-width": "1.7", "stroke-linejoin": "round" }),
+      s("path", { d: "M12 15.5v-5M9.8 12.6L12 10.4l2.2 2.2", fill: "none", stroke: "currentColor", "stroke-width": "1.7", "stroke-linecap": "round", "stroke-linejoin": "round" }))),
+    h("h2", { id: "sheet-title", text: "Sauvegarder mon app" }),
+    h("p", { class: "muted", text: n === null ? "Tes données ne sont encore que sur ce téléphone." : `Dernière sauvegarde il y a ${n} jours.` }),
+    h("ol", { class: "steps" }, ["Touche « Sauvegarder maintenant ».", "Choisis « Enregistrer dans Fichiers ».", "Choisis iCloud Drive, puis Enregistrer."].map((x) => h("li", { text: x }))),
+    h("div", { class: "btns" },
+      h("button", { type: "button", class: "btn primary", text: "Sauvegarder maintenant", onclick: async () => { closeSheet(); await exportData(); if (!backupDue()) toast("Sauvegarde du mois faite"); } }),
+      h("button", { type: "button", class: "btn", text: "Plus tard", onclick: () => { closeSheet(); toast("Je te le redemande à la prochaine ouverture"); } }))), "remind-sheet");
+  return true;
+}
+
 // ---------- 5.7 : repartir à zéro (comme Ctrl+R) ----------
 // Lancement à froid ou retour après 30 min : Dashboard, mois en cours, rien d'ouvert.
 const KEEP_ROUTE = "monAppli.keepRoute";
@@ -2914,7 +2935,7 @@ function freshStart() {
 }
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "hidden") awayAt = Date.now();
-  else if (awayAt && Date.now() - awayAt > 30 * 60000 && Date.now() > lockHoldUntil) { awayAt = 0; freshState(); if (location.hash && location.hash !== "#/") location.replace("#/"); }
+  else if (awayAt && Date.now() - awayAt > 30 * 60000 && Date.now() > lockHoldUntil) { awayAt = 0; try { sessionStorage.removeItem(REMIND_KEY); } catch (e) {} freshState(); if (location.hash && location.hash !== "#/") location.replace("#/"); }
 });
 // Tirer vers le bas en haut de la page : tout se recalcule et l'appli vérifie sa mise à jour.
 let swReg = null;
@@ -4542,6 +4563,8 @@ async function faceIdSetup() {
   setLockCfg(c);
 }
 async function faceIdCheck(c) {
+  // Jamais de fenêtre Face ID / clé d'accès si Face ID n'a pas été activé dans l'appli.
+  if (!c || !c.cred) throw new Error("Face ID non activé");
   const r = await navigator.credentials.get({ publicKey: { challenge: rand(32), rpId: location.hostname,
     allowCredentials: [{ type: "public-key", id: b64d(c.cred), transports: ["internal"] }], userVerification: "required", timeout: 60000 } });
   if (!r) throw new Error("annulé");
@@ -4599,7 +4622,7 @@ function showLock(auto) {
       if (!silent) pad.say("Face ID n'a pas fonctionné. Entre ton code.", "loss");
     }
   }
-  box.tryFace = tryFace;
+  if (cfg.cred) box.tryFace = tryFace;
   document.body.append(box);
   if (cfg.cred && auto) setTimeout(() => tryFace(true), 250);
   return true;
@@ -4623,7 +4646,7 @@ document.addEventListener("visibilitychange", () => {
     if (Date.now() > lockHoldUntil && !document.getElementById("lock")) showLock(false);
   } else {
     const lk = document.getElementById("lock");
-    if (lk) { if (lk.tryFace) lk.tryFace(true); }
+    if (lk) { if (lk.tryFace && (encOn() || (lockCfg() && lockCfg().cred))) lk.tryFace(true); }
     else if (hiddenAt && Date.now() - hiddenAt > 60000) showLock(true);
     else document.body.classList.remove("veiled");
     lockHoldUntil = 0;
@@ -6177,6 +6200,7 @@ function render(dir) {
   app.replaceChildren(...kids.filter((el) => !isFloat(el)));
   floatBox().replaceChildren(...kids.filter(isFloat));
   fitNums(app);
+  if (backupDue()) setTimeout(remindIfDue, 900);
   if (!saveOk || loadBroken) app.prepend(h("div", { class: "banner", role: "alert", text: loadBroken ? "Tes données n'ont pas pu être lues. Rien n'a été écrasé : va dans Réglages et sauvegarde pour restaurer une copie." : "Attention : l'appli n'arrive pas à enregistrer sur cet appareil. Va dans Menu, puis Réglages et sauvegarde." }));
   app.classList.toggle("is-analyse", r.page === "analyse");
   schedulePeeks();

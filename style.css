@@ -1380,3 +1380,8 @@ dialog#sheet.note-sheet .sheet-in { display:flex; flex-direction:column; min-hei
 .sheet-in > h2:first-child, .sheet-in > :first-child > h2:first-child, .sheet-in > :first-child > :first-child:is(.act-head, .na-head, .ex-head, .dsh-top, .ps-head, .ai-top, .card-head) { padding-right:44px; }
 .act-head { padding-right:44px; }
 .cal-day, .ag-day, .ag-date { touch-action:manipulation; }
+/* 5.7.3 : rappel du mois */
+.remind { display:flex; flex-direction:column; align-items:flex-start; }
+.remind-ic { width:54px; height:54px; border-radius:16px; display:grid; place-items:center; background:var(--accent-soft, #EFF4FE); color:var(--accent); margin:4px 0 12px; }
+.remind h2 { margin:0 0 4px; }
+.remind .btns { width:100%; }
