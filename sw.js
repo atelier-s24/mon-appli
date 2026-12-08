@@ -1,7 +1,7 @@
 "use strict";
 // Change ce numéro à chaque nouvelle version pour que les appareils récupèrent la mise à jour.
-const CACHE = "mon-appli-v5.7";
-const V = "5.7";
+const CACHE = "mon-appli-v5.7.1";
+const V = "5.7.1";
 const FILES = ["./", "index.html", "style.css?v=" + V, "app.js?v=" + V, "manifest.webmanifest",
                "logo-180.png", "logo-192.png", "logo-512.png"];
 

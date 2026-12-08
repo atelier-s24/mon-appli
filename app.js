@@ -5,7 +5,7 @@
 // - le texte saisi n'est jamais injecté en HTML (on crée les éléments un par un, jamais innerHTML) ;
 // - tout ce qui est chargé (stockage ou import) est revérifié champ par champ.
 
-const VERSION = "5.7";
+const VERSION = "5.7.1";
 const KEY = "monAppli.data";
 // Chiffrement (5.5) : données chiffrées dans ENC_KEY, réglages du coffre dans ENC_CFG.
 const ENC_KEY = "monAppli.enc", ENC_CFG = "monAppli.encfg";
@@ -2785,9 +2785,10 @@ async function chatLoad() {
 // Liens fixes vers tes conversations (Claude et Gemini). Seules ces deux adresses sont acceptées.
 // (fonction autonome : clean() l'utilise dès le chargement)
 function cleanLink(u, p) {
-  const hosts = p === "claude" ? ["claude.ai"] : p === "gemini" ? ["gemini.google.com", "g.co", "aistudio.google.com"] : [];
+  // Jamais un lien de partage public (/share) : il exposerait la conversation à n'importe qui.
+  const hosts = p === "claude" ? ["claude.ai"] : p === "gemini" ? ["gemini.google.com"] : [];
   if (typeof u !== "string" || u.length > 300) return "";
-  try { const x = new URL(u.trim()); return x.protocol === "https:" && !x.username && !x.password && hosts.includes(x.hostname) ? x.href : ""; } catch (e) { return ""; }
+  try { const x = new URL(u.trim()); return x.protocol === "https:" && !x.username && !x.password && hosts.includes(x.hostname) && !/^\/share\b/.test(x.pathname) ? x.href : ""; } catch (e) { return ""; }
 }
 const LINK_HOME = { claude: "https://claude.ai/new", gemini: "https://gemini.google.com/app" };
 // Le texte complet pour une conversation : consignes, résumé, analyse, dernière discussion et toutes les données.
@@ -2820,8 +2821,9 @@ function linkSheet(p) {
   const form = formWith(status,
     h("h2", { id: "sheet-title", text: "Ma conversation " + PROV_NAME[p] }),
     h("ol", { class: "steps" }, (p === "claude"
-      ? ["Ouvre ta conversation « Conseiller » dans Claude.", "Touche le titre en haut, puis « Partager » ou « Copier le lien ».", "Colle le lien ici."]
-      : ["Ouvre ta conversation dans Gemini.", "Copie l'adresse de la page (menu, Partager, Copier le lien).", "Colle le lien ici."]).map((x) => h("li", { text: x }))),
+      ? ["Ouvre ta conversation « Conseiller » sur claude.ai dans Safari.", "Touche la barre d'adresse et copie l'adresse : elle commence par https://claude.ai/chat/ (ou /project/).", "Colle-la ici."]
+      : ["Ouvre ta conversation sur gemini.google.com dans Safari.", "Touche la barre d'adresse et copie l'adresse : elle commence par https://gemini.google.com/app/.", "Colle-la ici."]).map((x) => h("li", { text: x }))),
+    h("p", { class: "small loss", text: "N'utilise jamais le bouton « Partager » : il crée un lien public." }),
     h("label", { class: "field" }, h("span", { text: "Lien" }), inp), status,
     h("div", { class: "btns" }, h("button", { class: "btn primary", type: "submit", text: "Enregistrer" }),
       cur ? h("button", { class: "btn", type: "button", text: "Retirer", onclick: () => { data.settings.links = { ...(data.settings.links || {}), [p]: "" }; save(); closeSheet(); render(null); toast("Lien retiré"); } }) : null,
@@ -2829,7 +2831,7 @@ function linkSheet(p) {
   form.addEventListener("submit", (e) => {
     e.preventDefault();
     const v = cleanLink(inp.value, p);
-    if (!v) { status.textContent = p === "claude" ? "Le lien doit commencer par https://claude.ai/" : "Le lien doit commencer par https://gemini.google.com/"; status.className = "small loss"; return; }
+    if (!v) { status.textContent = /\/share/.test(inp.value) ? "C'est un lien de partage public : copie plutôt l'adresse de la conversation." : p === "claude" ? "L'adresse doit commencer par https://claude.ai/" : "L'adresse doit commencer par https://gemini.google.com/"; status.className = "small loss"; return; }
     data.settings.links = { ...(data.settings.links || {}), [p]: v }; save(); closeSheet(); render(null); toast("Conversation enregistrée");
   });
   openSheet(form);
