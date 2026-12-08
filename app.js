@@ -5,7 +5,7 @@
 // - le texte saisi n'est jamais injecté en HTML (on crée les éléments un par un, jamais innerHTML) ;
 // - tout ce qui est chargé (stockage ou import) est revérifié champ par champ.
 
-const VERSION = "5.7.1";
+const VERSION = "5.7.2";
 const KEY = "monAppli.data";
 // Chiffrement (5.5) : données chiffrées dans ENC_KEY, réglages du coffre dans ENC_CFG.
 const ENC_KEY = "monAppli.enc", ENC_CFG = "monAppli.encfg";
@@ -638,10 +638,10 @@ function calendarBlock(ops, pend, secId) {
 
 // ---------- Sauvegarde : rappel discret ----------
 function daysSince(iso) { return iso ? Math.floor((Date.now() - dateOf(iso).getTime()) / 86400000) : null; }
-function backupBanner() {
+function backupBanner(minDays) {
   if (data.ops.length < 5) return null;
   const n = daysSince(data.lastExport);
-  if (n !== null && n < 7) return null;
+  if (n !== null && n < (minDays || 7)) return null;
   return h("div", { class: "banner", role: "status" },
     h("span", { text: n === null ? "Pas encore de sauvegarde dans iCloud." : `Dernière sauvegarde dans iCloud il y a ${n} jours.` }),
     h("button", { class: "link", type: "button", text: "Sauvegarder", onclick: exportData }));
@@ -727,7 +727,8 @@ function dashView() {
   if (data.sections.length === 0) { view.push(firstActivityCard(), h("div", { class: "fab-zone" }, h("button", { class: "voice-ball", type: "button", "aria-label": "Parler à l'appli", onclick: openVoice }, micIcon(26)))); return view; }
   // Le principal d'abord : le résultat, la courbe, puis le détail par activité et la répartition.
   const [hero, tl] = heroBlock(data.ops);
-  view.push(pauseBanner(liveSecs()), periodControl(), hero, lineChart(data.ops, liveSecs()), tl, activitiesTable(data.ops), repartitionBlock(data.ops));
+  // Plus de 10 jours sans copie hors du téléphone : rappel en haut, un geste suffit.
+  view.push(backupBanner(10), pauseBanner(liveSecs()), periodControl(), hero, lineChart(data.ops, liveSecs()), tl, activitiesTable(data.ops), repartitionBlock(data.ops));
   view.push(adviceTeaser(), upcomingCard(7), forecastBlock(), todoCard());
   view.push(fab(null));
   return view;
@@ -3087,6 +3088,15 @@ function activityView(sec, tab) {
 }
 
 // ---------- Appui long (comme sur les applis de l'iPhone) ----------
+// Clic fantôme : sur iPhone, relâcher un appui long peut « cliquer » sur la fenêtre qui vient de s'ouvrir sous le doigt
+// (elle se refermait aussitôt, ou un bouton s'activait). On ignore tout clic qui n'est pas précédé d'un vrai toucher.
+let lastTouchEnd = 0, ghostArmed = 0;
+window.addEventListener("touchstart", () => { ghostArmed = 0; }, { capture: true, passive: true });
+window.addEventListener("touchend", () => { lastTouchEnd = performance.now(); }, { capture: true, passive: true });
+function ghostArm() { ghostArmed = performance.now() + 900; }
+window.addEventListener("click", (e) => {
+  if (ghostArmed && performance.now() < ghostArmed) { e.preventDefault(); e.stopImmediatePropagation(); ghostArmed = 0; }
+}, true);
 function longPress(el, fn) {
   // Appui long : l'élément se marque pendant l'appui, et les options s'ouvrent quand on relâche (jamais avant).
   let timer = null, armed = false, touching = false, sx = 0, sy = 0, block = 0;
@@ -3103,7 +3113,7 @@ function longPress(el, fn) {
   el.addEventListener("touchend", (e) => {
     const was = armed;
     reset(); touching = false; armed = false;
-    if (was) { e.preventDefault(); block = Date.now(); fn(); }
+    if (was) { if (e.cancelable) e.preventDefault(); block = Date.now(); fn(); ghostArm(); }
   });
   el.addEventListener("touchcancel", () => { reset(); touching = false; armed = false; });
   el.addEventListener("click", (e) => { if (Date.now() - block < 600) { e.preventDefault(); e.stopImmediatePropagation(); } }, true);
@@ -3145,10 +3155,10 @@ function actionSheet(sec) {
     act(sec.pinned ? "Désépingler du dashboard" : "Épingler sur le dashboard", () => {
       sec.pinned = !sec.pinned; save(); render("fade"); toast(sec.pinned ? "Activité épinglée" : "Activité désépinglée");
     }),
-    act("Modifier (nom, couleur, type, URSSAF)", () => sectionSheet(sec)),
+    act("Modifier", () => sectionSheet(sec)),
     act("Voir les opérations", () => go(actHref(sec, "operations"), "left")),
-    pausable(sec) ? act(pauseAt(sec, todayISO()) ? "En pause : reprendre ou modifier" : "Mettre en pause (vacances, repos)", () => pauseSheet(sec)) : null,
-    act("Archiver (garder l'historique, retirer de l'écran)", () => archiveSection(sec)),
+    pausable(sec) ? act(pauseAt(sec, todayISO()) ? "En pause : reprendre ou modifier" : "Mettre en pause", () => pauseSheet(sec)) : null,
+    act("Archiver (historique gardé)", () => archiveSection(sec)),
     act(sec.premium ? "Supprimer (activité protégée)" : "Supprimer l'activité", () => deleteSection(sec), "danger"),
     act("Annuler", () => {}, "cancel")));
 }
@@ -5703,6 +5713,7 @@ function openSheet(content, cls) {
   sheet.replaceChildren(h("div", { class: "sheet-grab", "aria-hidden": "true" }), h("button", { type: "button", class: "sheet-x", "aria-label": "Fermer", onclick: closeSheet }, xIcon()), h("div", { class: "sheet-in" }, content));
   if (!sheet.open) sheet.showModal();
   sheet.scrollTop = 0;
+  if (performance.now() - lastTouchEnd < 60 && !ghostArmed) ghostArm();
 }
 // Fermeture : la feuille redescend en douceur (vitesse du doigt reprise si on l'a lancée).
 function closeSheet(v) {
@@ -5948,10 +5959,10 @@ function sectionSheet(sec) {
   const taxHint = tip("info", "Quel statut choisir ?", "Vinted avec tes propres affaires : « Pas concerné ». Micro-entreprise : le taux (cotisations et formation professionnelle, chiffres 2026) est retiré de chaque revenu pour te donner ton net.");
   const reBox = h("input", { type: "checkbox", checked: sec ? reinvestOnOf(sec) : false });
   const reWrap = h("label", { class: "check" }, reBox, h("span", null, h("strong", { text: "Je réinvestis dans cette activité" }),
-    h("span", { class: "sub-hint", text: "Coche pour l'achat-revente (racheter du stock). L'appli calcule la part à réinvestir. Laisse décoché pour Uber : le matériel ou l'entretien, tu les ajoutes toi-même en « Investi »." })));
+    h("span", { class: "sub-hint", text: "Pour l'achat-revente. Pas pour Uber : ajoute toi-même le matériel en « Investi »." })));
   const vlBox = h("input", { type: "checkbox", checked: sec ? !!sec.vl : false });
   const vlWrap = h("label", { class: "check" }, vlBox, h("span", null, h("strong", { text: "Impôt payé avec l'URSSAF" }),
-    h("span", { class: "sub-hint", text: "Versement libératoire : 1 % sur les ventes, 1,7 % sur les services. Coche seulement si tu as choisi cette option." })));
+    h("span", { class: "sub-hint", text: "Versement libératoire : 1 % ventes, 1,7 % services." })));
   let taxTouched = editing;
   tax.addEventListener("change", () => { taxTouched = true; customWrap.hidden = tax.value !== "custom"; });
   const syncKind = () => {

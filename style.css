@@ -1370,3 +1370,13 @@ dialog#sheet.note-sheet .sheet-in { display:flex; flex-direction:column; min-hei
 .pin-card .nswipe { border-radius:0; }
 .adv-hub > p:empty { display:none; }
 .reo-row .sub { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+
+/* 5.7.2 : corrections */
+.colors input, .gcolors input, .acc input { left:0; top:0; margin:0; width:1px; height:1px; }
+.check input { flex:none; }
+.check > span { display:flex; flex-direction:column; min-width:0; }
+.sub-hint { display:block; font-size:13px; line-height:1.35; color:var(--muted); margin-top:2px; font-weight:400; }
+/* La croix de fermeture ne cache plus le haut des fenêtres */
+.sheet-in > h2:first-child, .sheet-in > :first-child > h2:first-child, .sheet-in > :first-child > :first-child:is(.act-head, .na-head, .ex-head, .dsh-top, .ps-head, .ai-top, .card-head) { padding-right:44px; }
+.act-head { padding-right:44px; }
+.cal-day, .ag-day, .ag-date { touch-action:manipulation; }
